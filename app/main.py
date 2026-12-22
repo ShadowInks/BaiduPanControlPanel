@@ -1373,14 +1373,31 @@ def static_index() -> HTMLResponse:
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
+def _listen_socket(port: int = 8765):
+    import socket
+
+    try:
+        sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        sock.bind(("::", port))
+    except OSError:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("0.0.0.0", port))
+    sock.listen(2048)
+    sock.set_inheritable(True)
+    return sock
+
+
 def run() -> None:
     import uvicorn
 
     applog.setup()
+    listen_sock = _listen_socket(8765)
     uvicorn.run(
         "app.main:app",
-        host="0.0.0.0",
-        port=8765,
+        fd=listen_sock.fileno(),
         reload=False,
         log_config={
             "version": 1,
