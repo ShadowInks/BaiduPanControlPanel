@@ -207,3 +207,59 @@ def test_security_hardening_and_redaction(monkeypatch):
     assert img_resp.status_code == 200
     assert img_resp.headers.get("content-disposition", "").startswith("inline;")
     assert img_resp.headers.get("content-type", "").startswith("image/jpeg")
+
+
+def test_ip_ban_blocks_whole_site_and_escalates(monkeypatch):
+    from app import config, main
+
+    client = TestClient(app)
+    config.update(site_password="password1", app_key="demo-key", app_secret="demo-secret")
+    client.cookies.clear()
+
+    # 跳过错误时的 0.3s 延时以加速测试
+    monkeypatch.setattr(main.time, "sleep", lambda _s: None)
+    main._clear_login_fail("testclient")
+
+    # 前 4 次密码错误返回 401，第 5 次触发封禁返回 403
+    for _ in range(4):
+        resp = client.post("/api/login", json={"password": "wrong-password"})
+        assert resp.status_code == 401
+    banned = client.post("/api/login", json={"password": "wrong-password"})
+    assert banned.status_code == 403
+
+    # 被封禁后整站所有路径直接返回 403（含首页、登录页、session、静态页）
+    for target in ("/", "/api/session", "/static/login.html", "/api/browse"):
+        blocked = client.get(target)
+        assert blocked.status_code == 403
+        assert int(blocked.headers.get("retry-after", "0")) > 0
+    assert client.post("/api/login", json={"password": "password1"}).status_code == 403
+
+    # 模拟第 1 档封禁到期后，再次 3 分钟内错 5 次 -> 封禁升级到第 2 档（1 小时）
+    base = 10_000_000.0
+    main._clear_login_fail("1.2.3.4")
+    for i in range(5):
+        _cnt, ban_sec, level = main._record_login_fail("1.2.3.4", now=base + i)
+    assert ban_sec == main._LOGIN_BAN_STEPS[0]
+    assert level == 1
+    assert main._ip_ban_remaining("1.2.3.4", now=base + 10) > 0
+
+    after_first = base + main._LOGIN_BAN_STEPS[0] + 10
+    assert main._ip_ban_remaining("1.2.3.4", now=after_first) == 0
+    for i in range(5):
+        _cnt, ban_sec, level = main._record_login_fail("1.2.3.4", now=after_first + i)
+    assert ban_sec == main._LOGIN_BAN_STEPS[1]
+    assert level == 2
+
+    # 超过 3 分钟窗口的旧失败不累计触发封禁
+    main._clear_login_fail("5.6.7.8")
+    for i in range(4):
+        main._record_login_fail("5.6.7.8", now=base + i)
+    cnt, ban_sec, level = main._record_login_fail("5.6.7.8", now=base + main._LOGIN_WINDOW + 10)
+    assert cnt == 1
+    assert ban_sec == 0
+    assert level == 0
+
+    # 清理测试状态，确保不污染后续用例
+    main._clear_login_fail("testclient")
+    main._clear_login_fail("1.2.3.4")
+    main._clear_login_fail("5.6.7.8")

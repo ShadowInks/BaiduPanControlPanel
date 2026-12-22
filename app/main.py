@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import os
 import re
 import secrets
 import threading
@@ -26,13 +27,32 @@ app.add_middleware(applog.AccessLogMiddleware)
 db.init()
 
 
-_LOGIN_WINDOW = 15 * 60
-_LOGIN_MAX_FAILS = 8
+def _env_int(name: str, default: int, minimum: int = 1) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(minimum, int(raw))
+    except ValueError:
+        return default
+
+
+_LOGIN_WINDOW = _env_int("BAIDU_PAN_LOGIN_WINDOW", 3 * 60)
+_LOGIN_MAX_FAILS = _env_int("BAIDU_PAN_LOGIN_MAX_FAILS", 5)
+_LOGIN_BAN_STEPS = (
+    _env_int("BAIDU_PAN_BAN_BASE", 15 * 60),
+    60 * 60,
+    24 * 60 * 60,
+)
+_LOGIN_STRIKE_RESET = 24 * 60 * 60
 _LOGIN_MAX_IPS = 4096
 _SESSION_TTL = 7 * 24 * 3600
 _login_fails: dict[str, deque[float]] = defaultdict(deque)
+_ip_bans: dict[str, float] = {}
+_ip_strikes: dict[str, tuple[int, float]] = {}
 _login_lock = threading.Lock()
 _login_sem = threading.BoundedSemaphore(4)
+_ip_login_locks = [threading.Lock() for _ in range(64)]
 _session_lock = threading.Lock()
 
 _EXPORT_KINDS = {"files", "large", "duplicates"}
@@ -115,6 +135,16 @@ def _access_mode() -> str:
 
 @app.middleware("http")
 async def gate(request: Request, call_next):
+    ip = _client_ip(request)
+    ban_left = _ip_ban_remaining(ip)
+    if ban_left > 0:
+        response = JSONResponse(
+            {"detail": f"密码错误次数过多，当前 IP 已被拒绝访问，请 {ban_left} 秒后再试", "retry_after": ban_left},
+            status_code=403,
+            headers={"Retry-After": str(ban_left), "Cache-Control": "no-store"},
+        )
+        _apply_security_headers(response)
+        return response
     path = request.url.path
     mode = _access_mode()
     if mode == "locked":
@@ -313,47 +343,78 @@ def _client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
-def _prune_login_fails(now: float) -> None:
-    expired = []
+def _prune_login_state(now: float) -> None:
+    expired_fails = []
     for key, fails in _login_fails.items():
         while fails and now - fails[0] > _LOGIN_WINDOW:
             fails.popleft()
         if not fails:
-            expired.append(key)
-    for key in expired:
+            expired_fails.append(key)
+    for key in expired_fails:
         _login_fails.pop(key, None)
     if len(_login_fails) > _LOGIN_MAX_IPS:
         overflow = len(_login_fails) - _LOGIN_MAX_IPS
-        oldest = sorted(_login_fails.items(), key=lambda item: item[1][-1])[:overflow]
-        for key, _ in oldest:
+        for key, _ in sorted(_login_fails.items(), key=lambda item: item[1][-1])[:overflow]:
             _login_fails.pop(key, None)
 
+    for key in [k for k, until in _ip_bans.items() if until <= now]:
+        _ip_bans.pop(key, None)
+    if len(_ip_bans) > _LOGIN_MAX_IPS:
+        overflow = len(_ip_bans) - _LOGIN_MAX_IPS
+        for key, _ in sorted(_ip_bans.items(), key=lambda item: item[1])[:overflow]:
+            _ip_bans.pop(key, None)
 
-def _login_blocked(ip: str) -> bool:
-    now = time.time()
+    for key in [k for k, (_, ts) in _ip_strikes.items() if now - ts > _LOGIN_STRIKE_RESET]:
+        _ip_strikes.pop(key, None)
+    if len(_ip_strikes) > _LOGIN_MAX_IPS:
+        overflow = len(_ip_strikes) - _LOGIN_MAX_IPS
+        for key, _ in sorted(_ip_strikes.items(), key=lambda item: item[1][1])[:overflow]:
+            _ip_strikes.pop(key, None)
+
+
+def _ip_ban_remaining(ip: str, now: float | None = None) -> int:
+    ts = time.time() if now is None else now
     with _login_lock:
-        fails = _login_fails.get(ip)
-        if not fails:
-            return False
-        while fails and now - fails[0] > _LOGIN_WINDOW:
+        until = _ip_bans.get(ip)
+        if not until:
+            return 0
+        if until <= ts:
+            _ip_bans.pop(ip, None)
+            return 0
+        return max(1, int(until - ts))
+
+
+def _record_login_fail(ip: str, now: float | None = None) -> tuple[int, int, int]:
+    ts = time.time() if now is None else now
+    with _login_lock:
+        fails = _login_fails[ip]
+        while fails and ts - fails[0] > _LOGIN_WINDOW:
             fails.popleft()
-        if not fails:
+        fails.append(ts)
+        count = len(fails)
+        ban_sec = 0
+        level = 0
+        if count >= _LOGIN_MAX_FAILS:
+            prev_level, last_at = _ip_strikes.get(ip, (0, 0.0))
+            level = prev_level + 1 if (prev_level and ts - last_at <= _LOGIN_STRIKE_RESET) else 1
+            ban_sec = _LOGIN_BAN_STEPS[min(level - 1, len(_LOGIN_BAN_STEPS) - 1)]
+            _ip_bans[ip] = ts + ban_sec
+            _ip_strikes[ip] = (level, ts)
             _login_fails.pop(ip, None)
-            return False
-        return len(fails) >= _LOGIN_MAX_FAILS
-
-
-def _record_login_fail(ip: str) -> None:
-    now = time.time()
-    with _login_lock:
-        _login_fails[ip].append(now)
-        if len(_login_fails) > _LOGIN_MAX_IPS:
-            _prune_login_fails(now)
+        if (
+            len(_login_fails) > _LOGIN_MAX_IPS
+            or len(_ip_bans) > _LOGIN_MAX_IPS
+            or len(_ip_strikes) > _LOGIN_MAX_IPS
+        ):
+            _prune_login_state(ts)
+        return count, ban_sec, level
 
 
 def _clear_login_fail(ip: str) -> None:
     with _login_lock:
         _login_fails.pop(ip, None)
+        _ip_bans.pop(ip, None)
+        _ip_strikes.pop(ip, None)
 
 
 def _authed(request: Request) -> bool:
@@ -785,37 +846,53 @@ def api_session(request: Request) -> dict[str, Any]:
 @app.post("/api/login")
 def api_login(body: LoginIn, request: Request) -> JSONResponse:
     ip = _client_ip(request)
-    if _login_blocked(ip):
-        library.log_op("auth", "login_blocked", "", f"ip={ip}")
-        raise HTTPException(429, "尝试次数过多，请稍后再试")
-    if not _login_sem.acquire(timeout=3):
+    ban_left = _ip_ban_remaining(ip)
+    if ban_left > 0:
+        library.log_op("auth", "login_blocked", "", f"ip={ip} retry_after={ban_left}")
+        raise HTTPException(403, f"密码错误次数过多，当前 IP 已被拒绝访问，请 {ban_left} 秒后再试")
+    ip_lock = _ip_login_locks[hash(ip) & 63]
+    if not ip_lock.acquire(timeout=3):
         library.log_op("auth", "login_busy", "", f"ip={ip}")
         raise HTTPException(429, "当前登录请求过多，请稍后再试")
     try:
-        if _login_blocked(ip):
-            library.log_op("auth", "login_blocked", "", f"ip={ip}")
-            raise HTTPException(429, "尝试次数过多，请稍后再试")
+        ban_left = _ip_ban_remaining(ip)
+        if ban_left > 0:
+            library.log_op("auth", "login_blocked", "", f"ip={ip} retry_after={ban_left}")
+            raise HTTPException(403, f"密码错误次数过多，当前 IP 已被拒绝访问，请 {ban_left} 秒后再试")
+        if not _login_sem.acquire(timeout=3):
+            library.log_op("auth", "login_busy", "", f"ip={ip}")
+            raise HTTPException(429, "当前登录请求过多，请稍后再试")
         try:
-            cfg = config.load()
-        except config.ConfigError as exc:
-            raise HTTPException(503, "配置读取失败，系统已锁定") from exc
-        stored = cfg.get("site_password") or ""
-        if not stored or not config.auth_config_ready(cfg):
-            raise HTTPException(400, "请先同时设置访问密码和授权配置")
-        if not _verify_password(body.password, stored):
-            _record_login_fail(ip)
-            library.log_op("auth", "login_fail", "", f"ip={ip}")
-            time.sleep(0.3)
-            raise HTTPException(401, "访问密码不正确")
-        if not stored.startswith("pbkdf2$"):
-            config.update(site_password=_hash_password(body.password))
-        _clear_login_fail(ip)
-        library.log_op("auth", "login_ok", "", f"ip={ip}")
-        resp = JSONResponse({"ok": True})
-        _set_session_cookie(resp, request)
-        return resp
+            try:
+                cfg = config.load()
+            except config.ConfigError as exc:
+                raise HTTPException(503, "配置读取失败，系统已锁定") from exc
+            stored = cfg.get("site_password") or ""
+            if not stored or not config.auth_config_ready(cfg):
+                raise HTTPException(400, "请先同时设置访问密码和授权配置")
+            if not _verify_password(body.password, stored):
+                fails, ban_sec, level = _record_login_fail(ip)
+                library.log_op("auth", "login_fail", "", f"ip={ip} fails={fails}")
+                if ban_sec > 0:
+                    library.log_op("auth", "ip_banned", "", f"ip={ip} fails={fails} ban_sec={ban_sec} level={level}")
+                    applog.app("auth.ip_banned", level="warning", ip=ip, fails=fails, ban_sec=ban_sec, ban_level=level)
+                    raise HTTPException(
+                        403,
+                        f"密码连续错误 {fails} 次，当前 IP 已被拒绝访问 {ban_sec // 60} 分钟",
+                    )
+                time.sleep(0.3)
+                raise HTTPException(401, "访问密码不正确")
+            if not stored.startswith("pbkdf2$"):
+                config.update(site_password=_hash_password(body.password))
+            _clear_login_fail(ip)
+            library.log_op("auth", "login_ok", "", f"ip={ip}")
+            resp = JSONResponse({"ok": True})
+            _set_session_cookie(resp, request)
+            return resp
+        finally:
+            _login_sem.release()
     finally:
-        _login_sem.release()
+        ip_lock.release()
 
 
 @app.post("/api/password")
