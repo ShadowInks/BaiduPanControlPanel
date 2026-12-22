@@ -30,6 +30,11 @@ const state = {
   fileOrder: "asc",
   fileLoadToken: 0,
   thumbToken: 0,
+  prefetch: {
+    files: null,
+    search: null,
+    photos: null,
+  },
 };
 
 const titles = {
@@ -1614,14 +1619,73 @@ async function navigateDir(path) {
   await loadFiles(true);
 }
 
+function pageLimit() {
+  return Number($("pageSizeInput").value || state.settings.page_size || 100);
+}
+
+function prefetchKey(parts) {
+  return parts.map((part) => String(part ?? "")).join("\0");
+}
+
+function clearPrefetch(bucket) {
+  state.prefetch[bucket] = null;
+}
+
+function startPrefetch(bucket, key, loader) {
+  const current = state.prefetch[bucket];
+  if (current && current.key === key) return current.promise;
+  const entry = { key, data: null, promise: null };
+  entry.promise = loader().then((data) => {
+    if (state.prefetch[bucket] === entry) entry.data = data;
+    return data;
+  }).catch((err) => {
+    if (state.prefetch[bucket] === entry) state.prefetch[bucket] = null;
+    throw err;
+  });
+  state.prefetch[bucket] = entry;
+  return entry.promise;
+}
+
+async function takePrefetch(bucket, key, loader) {
+  const current = state.prefetch[bucket];
+  if (current && current.key === key) {
+    state.prefetch[bucket] = null;
+    if (current.data) return current.data;
+    try {
+      return await current.promise;
+    } catch {
+      return loader();
+    }
+  }
+  return loader();
+}
+
+function browseUrl(path, offset, limit, sort, order, focus) {
+  return `/api/browse?path=${encodeURIComponent(path)}&offset=${offset}&limit=${limit}&sort=${sort}&order=${order}&focus=${encodeURIComponent(focus || "")}`;
+}
+
+function prefetchNextFiles(hasMore) {
+  if (!hasMore) {
+    clearPrefetch("files");
+    return;
+  }
+  const limit = pageLimit();
+  const sort = state.fileSort || "name";
+  const order = state.fileOrder || "asc";
+  const offset = state.fileOffset;
+  const key = prefetchKey([state.filePath, offset, limit, sort, order, ""]);
+  startPrefetch("files", key, () => api(browseUrl(state.filePath, offset, limit, sort, order, "")));
+}
+
 async function loadFiles(reset, options = {}) {
   const token = (state.fileLoadToken || 0) + 1;
   state.fileLoadToken = token;
   if (reset) {
     state.fileOffset = 0;
     state.fileItems = [];
+    clearPrefetch("files");
   }
-  const limit = Number($("pageSizeInput").value || state.settings.page_size || 100);
+  const limit = pageLimit();
   const sort = state.fileSort || "name";
   const order = state.fileOrder || "asc";
   renderCrumb(state.filePath);
@@ -1629,10 +1693,12 @@ async function loadFiles(reset, options = {}) {
   $("fileLayout").classList.toggle("with-tree", state.settings.browse_mode === "tree");
   $("fileTree").classList.toggle("hidden", state.settings.browse_mode !== "tree");
   const treeTask = state.settings.browse_mode === "tree" ? expandTreeTo(state.filePath) : Promise.resolve();
-  $("fileHint").textContent = `正在加载 ${state.filePath} …`;
   const focus = options.focus || "";
   const offset = reset && !focus ? 0 : state.fileOffset;
-  const data = await api(`/api/browse?path=${encodeURIComponent(state.filePath)}&offset=${offset}&limit=${limit}&sort=${sort}&order=${order}&focus=${encodeURIComponent(focus)}`);
+  const key = prefetchKey([state.filePath, offset, limit, sort, order, focus]);
+  const cached = !reset && !focus && state.prefetch.files && state.prefetch.files.key === key && state.prefetch.files.data;
+  if (!cached) $("fileHint").textContent = `正在加载 ${state.filePath} …`;
+  const data = await takePrefetch("files", key, () => api(browseUrl(state.filePath, offset, limit, sort, order, focus)));
   if (token !== state.fileLoadToken) return;
   if (focus) {
     state.fileItems = data.items || [];
@@ -1644,6 +1710,7 @@ async function loadFiles(reset, options = {}) {
   renderFileItems(state.fileItems, "filePane");
   $("fileHint").textContent = `${state.filePath} ｜ 已显示 ${state.fileItems.length} / ${data.total} ｜ 目录 ${data.dir_total} ｜ 文件 ${data.file_total}`;
   setMoreButtons(["btnLoadMore", "btnLoadMoreTop"], !!data.has_more);
+  prefetchNextFiles(!!data.has_more);
   treeTask.catch(() => {});
   api("/api/recents", { method: "POST", body: JSON.stringify({ path: state.filePath, name: state.filePath.split("/").pop() || "/", isdir: true }) })
     .then(() => loadQuickLists())
@@ -1656,12 +1723,7 @@ function setMoreButtons(ids, visible) {
   });
 }
 
-async function runSearch(reset) {
-  if (reset) {
-    state.searchOffset = 0;
-    state.searchItems = [];
-  }
-  const limit = Number($("pageSizeInput").value || state.settings.page_size || 100);
+function searchParams(offset, limit) {
   const params = new URLSearchParams({
     q: $("advQ").value.trim(),
     mode: $("advMode").value,
@@ -1669,7 +1731,7 @@ async function runSearch(reset) {
     ext: $("advExt").value.trim(),
     sort: $("advSort").value,
     order: "desc",
-    offset: String(state.searchOffset),
+    offset: String(offset),
     limit: String(limit),
   });
   if ($("advCategory").value) params.set("category", $("advCategory").value);
@@ -1677,13 +1739,39 @@ async function runSearch(reset) {
   if ($("advMax").value) params.set("max_size", String(Math.round(Number($("advMax").value) * 1024 * 1024)));
   if ($("advFrom").value) params.set("mtime_from", String(Math.floor(new Date($("advFrom").value).getTime() / 1000)));
   if ($("advTo").value) params.set("mtime_to", String(Math.floor(new Date($("advTo").value).getTime() / 1000) + 86399));
-  $("searchHint").textContent = "正在搜索…";
-  const data = await api(`/api/search/advanced?${params.toString()}`);
+  return params;
+}
+
+function prefetchNextSearch(hasMore) {
+  if (!hasMore) {
+    clearPrefetch("search");
+    return;
+  }
+  const limit = pageLimit();
+  const offset = state.searchOffset;
+  const params = searchParams(offset, limit);
+  const key = prefetchKey([params.toString()]);
+  startPrefetch("search", key, () => api(`/api/search/advanced?${params.toString()}`));
+}
+
+async function runSearch(reset) {
+  if (reset) {
+    state.searchOffset = 0;
+    state.searchItems = [];
+    clearPrefetch("search");
+  }
+  const limit = pageLimit();
+  const params = searchParams(state.searchOffset, limit);
+  const key = prefetchKey([params.toString()]);
+  const cached = !reset && state.prefetch.search && state.prefetch.search.key === key && state.prefetch.search.data;
+  if (!cached) $("searchHint").textContent = "正在搜索…";
+  const data = await takePrefetch("search", key, () => api(`/api/search/advanced?${params.toString()}`));
   state.searchItems = reset ? (data.items || []) : state.searchItems.concat(data.items || []);
   state.searchOffset = state.searchItems.length;
   renderFileItems(state.searchItems, "searchPane");
   $("searchHint").textContent = `共 ${data.total} 条，已显示 ${state.searchItems.length}`;
   setMoreButtons(["btnSearchMore", "btnSearchMoreTop"], !!data.has_more);
+  prefetchNextSearch(!!data.has_more);
 }
 
 async function loadSettings() {
@@ -1850,14 +1938,32 @@ function selectedListedItems() {
   return [...state.fileSelected].map((path) => findListedItem(path)).filter(Boolean);
 }
 
+function photoUrl(offset, limit) {
+  return `/api/photos?group=${state.photoGroup}&offset=${offset}&limit=${limit}`;
+}
+
+function prefetchNextPhotos(hasMore) {
+  if (!hasMore) {
+    clearPrefetch("photos");
+    return;
+  }
+  const limit = Number($("pageSizeInput")?.value || 100);
+  const offset = state.photoOffset;
+  const key = prefetchKey([state.photoGroup, offset, limit]);
+  startPrefetch("photos", key, () => api(photoUrl(offset, limit)));
+}
+
 async function loadPhotos(reset) {
   if (reset) {
     state.photoOffset = 0;
     state.photoItems = [];
+    clearPrefetch("photos");
   }
   const limit = Number($("pageSizeInput")?.value || 100);
-  $("photoHint").textContent = "正在加载图片墙…";
-  const data = await api(`/api/photos?group=${state.photoGroup}&offset=${state.photoOffset}&limit=${limit}`);
+  const key = prefetchKey([state.photoGroup, state.photoOffset, limit]);
+  const cached = !reset && state.prefetch.photos && state.prefetch.photos.key === key && state.prefetch.photos.data;
+  if (!cached) $("photoHint").textContent = "正在加载图片墙…";
+  const data = await takePrefetch("photos", key, () => api(photoUrl(state.photoOffset, limit)));
   state.photoItems = reset ? (data.items || []) : state.photoItems.concat(data.items || []);
   state.photoOffset = state.photoItems.length;
   const groups = {};
@@ -1902,6 +2008,7 @@ async function loadPhotos(reset) {
   $("photoHint").textContent = `共 ${data.total} 张，已显示 ${state.photoItems.length}，按${state.photoGroup === "dir" ? "目录" : "日期"}分组`;
   setMoreButtons(["btnPhotoMore", "btnPhotoMoreTop"], !!data.has_more);
   fillThumbs(state.photoItems);
+  prefetchNextPhotos(!!data.has_more);
 }
 
 async function loadRecycle() {

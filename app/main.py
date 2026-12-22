@@ -73,6 +73,19 @@ _UNSAFE_INLINE_EXTS = {
     ".mhtml", ".mht", ".js", ".mjs", ".swf",
 }
 _PLAIN_TEXT_PREVIEW_EXTS = {".txt", ".md", ".json", ".csv", ".log"}
+_PREVIEW_MEDIA_TYPES = {
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
+    ".mkv": "video/x-matroska",
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".flac": "audio/flac",
+    ".wav": "audio/wav",
+    ".ogg": "audio/ogg",
+}
 _HTML_NO_STORE = {"/", "/static/login.html", "/static/index.html", "/static/setup.html", "/static/locked.html"}
 _HASHED_ASSETS = {"/static/app.js": "app.js", "/static/style.css": "style.css"}
 _asset_hash_cache: dict[str, tuple[int, int, str]] = {}
@@ -1117,7 +1130,7 @@ def _stream_remote_file(fs_id: int, request: Request, download: bool):
     if not dlink:
         raise HTTPException(400, "无法获取文件地址")
     remote = baidu.open_dlink(dlink, request.headers.get("range"))
-    headers = {"X-Content-Type-Options": "nosniff"}
+    headers = {"X-Content-Type-Options": "nosniff", "Accept-Ranges": "bytes"}
     for key in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"):
         if remote.headers.get(key):
             headers[key] = remote.headers[key]
@@ -1135,6 +1148,10 @@ def _stream_remote_file(fs_id: int, request: Request, download: bool):
         elif ext in _PLAIN_TEXT_PREVIEW_EXTS:
             media_type = "text/plain; charset=utf-8"
             headers["Content-Type"] = media_type
+        elif ext in _PREVIEW_MEDIA_TYPES and raw_ct in {"", "application/octet-stream", "binary/octet-stream"}:
+            media_type = _PREVIEW_MEDIA_TYPES[ext]
+            headers["Content-Type"] = media_type
+    headers["Accept-Ranges"] = "bytes"
     headers["Content-Disposition"] = f"{disposition}; filename=\"download\"; filename*=UTF-8''{quote(filename)}"
     return _stream_remote(
         remote,
