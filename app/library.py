@@ -7,6 +7,8 @@ from . import applog, db
 from .browse import official_url
 from .normalize import CATEGORY_NAMES
 
+RECENT_LIMIT = 50
+
 
 def log_op(
     kind: str,
@@ -42,6 +44,17 @@ def list_logs(limit: int = 200, kind: str = "") -> list[dict[str, Any]]:
     return [dict(r) for r in rows]
 
 
+def _prune_recents(conn) -> None:
+    conn.execute(
+        """
+        DELETE FROM recents WHERE path NOT IN (
+            SELECT path FROM recents ORDER BY visited_at DESC, rowid DESC LIMIT ?
+        )
+        """,
+        (RECENT_LIMIT,),
+    )
+
+
 def touch_recent(path: str, name: str, isdir: bool) -> None:
     with db.tx() as conn:
         conn.execute(
@@ -49,16 +62,33 @@ def touch_recent(path: str, name: str, isdir: bool) -> None:
             INSERT INTO recents(path, name, isdir, visited_at) VALUES(?,?,?,?)
             ON CONFLICT(path) DO UPDATE SET name=excluded.name, isdir=excluded.isdir, visited_at=excluded.visited_at
             """,
-            (path, name, 1 if isdir else 0, int(time.time())),
+            (path, name, 1 if isdir else 0, int(time.time() * 1000)),
         )
-        conn.execute(
-            "DELETE FROM recents WHERE path NOT IN (SELECT path FROM recents ORDER BY visited_at DESC LIMIT 50)"
-        )
+        _prune_recents(conn)
 
 
 def list_recents() -> list[dict[str, Any]]:
-    rows = db.connect().execute("SELECT * FROM recents ORDER BY visited_at DESC LIMIT 50").fetchall()
+    with db.tx() as conn:
+        _prune_recents(conn)
+        rows = conn.execute(
+            "SELECT * FROM recents ORDER BY visited_at DESC, rowid DESC LIMIT ?",
+            (RECENT_LIMIT,),
+        ).fetchall()
     return [_decorate(dict(r)) for r in rows]
+
+
+def delete_recent(path: str) -> None:
+    with db.tx() as conn:
+        conn.execute("DELETE FROM recents WHERE path=?", (path,))
+    log_op("recent", "delete", path)
+
+
+def clear_recents() -> int:
+    with db.tx() as conn:
+        count = int(conn.execute("SELECT COUNT(*) FROM recents").fetchone()[0])
+        conn.execute("DELETE FROM recents")
+    log_op("recent", "clear", "", f"count={count}")
+    return count
 
 
 def toggle_favorite(path: str, name: str, isdir: bool) -> dict[str, Any]:

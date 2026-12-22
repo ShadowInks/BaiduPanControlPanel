@@ -1242,6 +1242,18 @@ def api_recent_touch(body: RecentIn) -> dict[str, Any]:
     return {"ok": True}
 
 
+@app.post("/api/recents/delete")
+def api_recent_delete(body: RecentIn) -> dict[str, Any]:
+    library.delete_recent(body.path)
+    return {"ok": True}
+
+
+@app.post("/api/recents/clear")
+def api_recents_clear() -> dict[str, Any]:
+    removed = library.clear_recents()
+    return {"ok": True, "removed": removed}
+
+
 @app.post("/api/files/move")
 def api_files_move(body: PathsIn) -> dict[str, Any]:
     _require_remote()

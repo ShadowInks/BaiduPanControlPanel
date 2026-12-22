@@ -94,19 +94,31 @@
           </div>
         </div>
         <div class="quick-lists">
-          <div><b>收藏夹</b><div id="favList" class="chip-list"></div></div>
-          <div><b>最近访问</b><div id="recentList" class="chip-list"></div></div>
+          <div class="quick-col">
+            <div class="quick-head"><b>收藏夹</b></div>
+            <div id="favList" class="chip-list"></div>
+          </div>
+          <div class="quick-col">
+            <div class="quick-head">
+              <b>最近访问</b>
+              <button id="btnClearRecents" class="linkish hidden" type="button">全部清空</button>
+            </div>
+            <div id="recentList" class="chip-list recent-list"></div>
+          </div>
         </div>
         <p id="fileHint" class="muted"></p>
-        <div class="row load-more-bar">
-          <button id="btnLoadMoreTop" class="hidden">继续加载下一批</button>
-        </div>
         <div id="fileLayout" class="file-layout">
           <aside id="fileTree" class="file-tree hidden"></aside>
-          <div id="filePane" class="file-pane"></div>
-        </div>
-        <div class="row load-more-bar">
-          <button id="btnLoadMore" class="hidden">继续加载下一批</button>
+          <div class="file-main">
+            <div class="row load-more-bar">
+              <button id="btnLoadMoreTop" class="hidden">继续加载</button>
+            </div>
+            <div id="filePane" class="file-pane"></div>
+            <div class="row load-more-bar file-load-more">
+              <button id="btnLoadMore" class="hidden">继续加载</button>
+              <button id="btnFileTop" type="button">返回顶部</button>
+            </div>
+          </div>
         </div>
       </article>
     </section>
@@ -154,12 +166,12 @@
         <div class="row">
           <button id="btnAdvSearch" class="primary">搜索</button>
           <button id="btnDownloadSearch">下载所选</button>
-          <button id="btnSearchMoreTop" class="hidden">继续加载下一批</button>
+          <button id="btnSearchMoreTop" class="hidden">继续加载</button>
         </div>
         <p id="searchHint" class="muted"></p>
         <div id="searchPane"></div>
         <div class="row load-more-bar">
-          <button id="btnSearchMore" class="hidden">继续加载下一批</button>
+          <button id="btnSearchMore" class="hidden">继续加载</button>
         </div>
       </article>
     </section>
@@ -170,15 +182,22 @@
           <button id="btnPhotoDate">按拍摄/修改日期</button>
           <button id="btnPhotoDir">按目录</button>
           <button id="btnPhotoTaken">拉取拍摄时间</button>
+          <div class="seg" role="group" aria-label="照片大小">
+            <span class="seg-label">大小</span>
+            <button id="btnPhotoSizeSmall" class="active">小</button>
+            <button id="btnPhotoSizeMedium">中</button>
+            <button id="btnPhotoSizeLarge">大</button>
+          </div>
           <label class="inline nowrap"><input id="photoListPreviewToggle" type="checkbox" /> 列表预览</label>
           <label class="inline nowrap"><input id="photoClickPreviewToggle" type="checkbox" checked /> 点击预览</label>
           <button id="btnDownloadPhotos">下载所选</button>
-          <button id="btnPhotoMoreTop" class="hidden">继续加载下一批</button>
+          <button id="btnPhotoMoreTop" class="hidden">继续加载</button>
         </div>
         <p id="photoHint" class="muted"></p>
         <div id="photoPane"></div>
         <div class="row load-more-bar">
-          <button id="btnPhotoMore" class="hidden">继续加载下一批</button>
+          <button id="btnPhotoMore" class="hidden">继续加载</button>
+          <button id="btnPhotoTop" type="button">返回顶部</button>
         </div>
       </article>
     </section>

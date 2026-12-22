@@ -9,6 +9,7 @@ const state = {
   searchOffset: 0,
   searchItems: [],
   photoGroup: "date",
+  photoSize: "small",
   photoOffset: 0,
   photoItems: [],
   previewList: [],
@@ -769,6 +770,36 @@ async function consumeOAuthCallback() {
   return false;
 }
 
+function restorePhotoSize() {
+  const saved = localStorage.getItem("pan.photoSize");
+  state.photoSize = ["small", "medium", "large"].includes(saved) ? saved : "small";
+}
+
+function syncPhotoSizeButtons() {
+  const map = {
+    btnPhotoSizeSmall: "small",
+    btnPhotoSizeMedium: "medium",
+    btnPhotoSizeLarge: "large",
+  };
+  Object.entries(map).forEach(([id, size]) => {
+    if ($(id)) $(id).classList.toggle("active", state.photoSize === size);
+  });
+}
+
+function applyPhotoSize(size) {
+  state.photoSize = size;
+  localStorage.setItem("pan.photoSize", size);
+  syncPhotoSizeButtons();
+  $("photoPane").querySelectorAll(".gallery").forEach((el) => {
+    el.className = photoGalleryClass();
+  });
+  if (state.view !== "photos") return;
+  resetThumbLoads();
+  fillThumbs(state.photoItems);
+  const pref = state.prefetch.photos;
+  if (pref && pref.data) prefetchThumbs(pref.data.items || []);
+}
+
 function restoreFileSort() {
   try {
     const saved = JSON.parse(localStorage.getItem("pan.fileSort") || "null");
@@ -783,6 +814,8 @@ function restoreFileSort() {
 }
 
 async function boot() {
+  restorePhotoSize();
+  syncPhotoSizeButtons();
   const session = await api("/api/session");
   if (session.password_required && !session.ok) {
     location.replace("/");
@@ -937,19 +970,44 @@ function loadImage(src) {
 }
 
 const thumbBlobCache = new Map();
+const thumbJobs = new Map();
 let thumbAbort = null;
+let thumbPrefetchAbort = null;
+let visibleThumbFill = Promise.resolve();
 
 function thumbCacheKey(fsId, size) {
   return `${fsId}:${size}`;
 }
 
+function thumbSize() {
+  if (state.view === "photos") {
+    if (state.photoSize === "large") return "url3";
+    if (state.photoSize === "medium") return "url2";
+    return "url1";
+  }
+  return state.settings.list_mode === "large" ? "url3" : "url1";
+}
+
+function photoGalleryClass() {
+  return `gallery photo-${state.photoSize || "small"}`;
+}
+
 function rememberThumbBlob(key, url) {
   thumbBlobCache.set(key, url);
-  if (thumbBlobCache.size <= 400) return;
+  if (thumbBlobCache.size <= 2500) return;
   const oldest = thumbBlobCache.keys().next().value;
   const oldUrl = thumbBlobCache.get(oldest);
   thumbBlobCache.delete(oldest);
   if (oldUrl) URL.revokeObjectURL(oldUrl);
+}
+
+function resetThumbLoads() {
+  state.thumbToken = (state.thumbToken || 0) + 1;
+  if (thumbAbort) thumbAbort.abort();
+  if (thumbPrefetchAbort) thumbPrefetchAbort.abort();
+  thumbAbort = new AbortController();
+  thumbPrefetchAbort = new AbortController();
+  thumbJobs.clear();
 }
 
 function paintThumb(el, url) {
@@ -969,10 +1027,15 @@ function thumbCellsById() {
   return map;
 }
 
-async function readThumbBatch(response, token, size) {
+function paintThumbId(fsId, url) {
+  document.querySelectorAll(`.thumb-cell[data-fsid="${fsId}"], .gallery-fallback[data-fsid="${fsId}"]`).forEach((el) => {
+    paintThumb(el, url);
+  });
+}
+
+async function readThumbBatch(response, size, alive) {
   const reader = response.body.getReader();
   let buffer = new Uint8Array();
-  const cells = thumbCellsById();
   const append = (chunk) => {
     const next = new Uint8Array(buffer.length + chunk.length);
     next.set(buffer);
@@ -982,7 +1045,7 @@ async function readThumbBatch(response, token, size) {
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
-    if (token !== state.thumbToken) {
+    if (alive && !alive()) {
       reader.cancel();
       return;
     }
@@ -1004,7 +1067,7 @@ async function readThumbBatch(response, token, size) {
         const blob = new Blob([buffer.slice(dataStart, dataStart + dataLen)], { type });
         const url = URL.createObjectURL(blob);
         rememberThumbBlob(thumbCacheKey(String(fsId), size), url);
-        (cells.get(String(fsId)) || []).forEach((el) => paintThumb(el, url));
+        paintThumbId(fsId, url);
       }
       offset += total;
     }
@@ -1012,44 +1075,91 @@ async function readThumbBatch(response, token, size) {
   }
 }
 
-async function fillThumbs(items) {
-  if (!state.settings.list_preview_enabled) return;
-  const ids = items.filter((x) => !x.isdir && x.fs_id).map((x) => x.fs_id);
-  if (!ids.length) return;
-  const token = (state.thumbToken || 0) + 1;
-  state.thumbToken = token;
-  if (thumbAbort) thumbAbort.abort();
-  thumbAbort = new AbortController();
-  const size = state.settings.list_mode === "large" ? "url3" : "url1";
-  const cells = thumbCellsById();
-  const missing = [];
+function thumbIds(items) {
+  return [...new Set((items || []).filter((x) => !x.isdir && x.fs_id).map((x) => x.fs_id))];
+}
+
+function paintCachedThumbs(ids, size) {
   ids.forEach((fsId) => {
-    const key = thumbCacheKey(String(fsId), size);
-    const cached = thumbBlobCache.get(key);
-    if (cached) {
-      (cells.get(String(fsId)) || []).forEach((el) => paintThumb(el, cached));
-    } else {
-      missing.push(fsId);
-    }
+    const cached = thumbBlobCache.get(thumbCacheKey(String(fsId), size));
+    if (cached) paintThumbId(fsId, cached);
   });
-  if (!missing.length) return;
-  try {
+}
+
+async function fetchThumbBatch(ids, size, signal, alive) {
+  const missing = ids.filter((fsId) => {
+    const key = thumbCacheKey(String(fsId), size);
+    return !thumbBlobCache.has(key) && !thumbJobs.has(key);
+  });
+  if (!missing.length) {
+    const pending = ids.map((fsId) => thumbJobs.get(thumbCacheKey(String(fsId), size))).filter(Boolean);
+    if (pending.length) await Promise.all(pending);
+    return;
+  }
+  const job = (async () => {
     const response = await fetch("/api/preview/thumb-batch", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ fs_ids: missing, size }),
-      signal: thumbAbort.signal,
+      signal,
     });
     if (response.status === 401) {
       location.replace("/");
       return;
     }
     if (!response.ok) throw new Error("缩略图加载失败");
-    await readThumbBatch(response, token, size);
+    await readThumbBatch(response, size, alive);
+  })();
+  missing.forEach((fsId) => thumbJobs.set(thumbCacheKey(String(fsId), size), job));
+  try {
+    await job;
+  } finally {
+    missing.forEach((fsId) => {
+      const key = thumbCacheKey(String(fsId), size);
+      if (thumbJobs.get(key) === job) thumbJobs.delete(key);
+    });
+  }
+}
+
+async function prefetchThumbs(items) {
+  if (!state.settings.list_preview_enabled) return;
+  const ids = thumbIds(items);
+  if (!ids.length) return;
+  const token = state.thumbToken;
+  await visibleThumbFill;
+  if (token !== state.thumbToken) return;
+  if (!thumbPrefetchAbort) thumbPrefetchAbort = new AbortController();
+  const size = thumbSize();
+  try {
+    await fetchThumbBatch(ids, size, thumbPrefetchAbort.signal, () => token === state.thumbToken);
   } catch (err) {
     if (err.name === "AbortError") return;
-    toast(err.message);
   }
+}
+
+async function fillThumbsNow(items) {
+  if (!state.settings.list_preview_enabled) return;
+  const ids = thumbIds(items);
+  if (!ids.length) return;
+  if (!thumbAbort) thumbAbort = new AbortController();
+  const size = thumbSize();
+  const token = state.thumbToken;
+  paintCachedThumbs(ids, size);
+  const pending = ids.map((fsId) => thumbJobs.get(thumbCacheKey(String(fsId), size))).filter(Boolean);
+  if (pending.length) await Promise.all(pending).catch(() => {});
+  paintCachedThumbs(ids, size);
+  try {
+    await fetchThumbBatch(ids, size, thumbAbort.signal, () => token === state.thumbToken);
+    paintCachedThumbs(ids, size);
+  } catch (err) {
+    if (err.name !== "AbortError") toast(err.message);
+  }
+}
+
+function fillThumbs(items) {
+  const run = fillThumbsNow(items);
+  visibleThumbFill = Promise.resolve(run).catch(() => {});
+  return run;
 }
 
 function itemActions(item) {
@@ -1091,14 +1201,8 @@ function bindFileSort(pane, paneId) {
   });
 }
 
-function renderFileItems(items, paneId) {
-  const pane = $(paneId);
-  const mode = state.settings.list_mode;
-  pane.className = `file-pane mode-${mode}`;
-  if (mode === "thumb" || mode === "large") {
-    const sortBar = paneId === "filePane" ? gallerySortBar() : "";
-    pane.innerHTML = `${sortBar}<div class="gallery ${mode === "large" ? "large" : ""}">${items.map((item) => `
-      <div class="gallery-card ${state.locatePath === item.path ? "located" : ""}" data-path="${escapeHtml(item.path)}" data-isdir="${item.isdir ? 1 : 0}" data-fsid="${item.fs_id || ""}">
+function fileCardHtml(item) {
+  return `<div class="gallery-card ${state.locatePath === item.path ? "located" : ""}" data-path="${escapeHtml(item.path)}" data-isdir="${item.isdir ? 1 : 0}" data-fsid="${item.fs_id || ""}">
         <div class="thumb-cell gallery-fallback" data-fsid="${item.fs_id || ""}">${fileIcon(item)}</div>
         <div class="dup-path"><b>${escapeHtml(item.name)}</b></div>
         <div class="dup-dir">${escapeHtml(item.category_name || "")} · ${fmtBytes(item.size)}</div>
@@ -1107,11 +1211,11 @@ function renderFileItems(items, paneId) {
           <label class="inline"><input type="checkbox" data-select="${escapeHtml(item.path)}" ${state.fileSelected.has(item.path) ? "checked" : ""}> 选</label>
           ${itemActions(item)}
         </div>
-      </div>`).join("")}</div>`;
-  } else {
-    pane.innerHTML = `<table class="file-table">
-      <tr><th class="check-col"><input type="checkbox" data-select-all="${paneId}"></th><th class="thumb-col"></th>${paneId === "filePane" ? `${sortHeader("name", "名称")}${sortHeader("category", "类型")}${sortHeader("size", "大小")}${sortHeader("ctime", "创建时间")}${sortHeader("mtime", "修改时间")}` : "<th>名称</th><th>类型</th><th>大小</th><th>创建时间</th><th>修改时间</th>"}<th>路径</th><th></th></tr>
-      ${items.map((item) => `<tr class="${state.locatePath === item.path ? "located" : ""}" data-path="${escapeHtml(item.path)}" data-isdir="${item.isdir ? 1 : 0}" data-fsid="${item.fs_id || ""}">
+      </div>`;
+}
+
+function fileRowHtml(item) {
+  return `<tr class="${state.locatePath === item.path ? "located" : ""}" data-path="${escapeHtml(item.path)}" data-isdir="${item.isdir ? 1 : 0}" data-fsid="${item.fs_id || ""}">
         <td><input type="checkbox" data-select="${escapeHtml(item.path)}" ${state.fileSelected.has(item.path) ? "checked" : ""}></td>
         <td class="thumb-cell" data-fsid="${item.fs_id || ""}">${fileIcon(item)}</td>
         <td class="name-cell"><a href="#" data-open="${escapeHtml(item.path)}">${escapeHtml(item.name)}</a></td>
@@ -1121,9 +1225,10 @@ function renderFileItems(items, paneId) {
         <td>${fmtTime(item.mtime)}</td>
         <td class="dup-path">${escapeHtml(item.path)}</td>
         <td>${itemActions(item)}</td>
-      </tr>`).join("")}
-    </table>`;
-  }
+      </tr>`;
+}
+
+function bindFileItems(pane, paneId) {
   pane.querySelectorAll("tr[data-path], .gallery-card").forEach((el) => {
     el.onclick = (ev) => {
       if (ev.target.closest("a[target=_blank], a[href^='/api/download'], input, button")) return;
@@ -1147,11 +1252,14 @@ function renderFileItems(items, paneId) {
   const selectAll = pane.querySelector("[data-select-all]");
   if (selectAll) {
     selectAll.onchange = () => {
-      items.forEach((item) => {
+      const current = paneId === "searchPane" ? state.searchItems : state.fileItems;
+      current.forEach((item) => {
         if (selectAll.checked) state.fileSelected.add(item.path);
         else state.fileSelected.delete(item.path);
       });
-      renderFileItems(items, paneId);
+      pane.querySelectorAll("[data-select]").forEach((box) => {
+        box.checked = selectAll.checked;
+      });
     };
   }
   pane.querySelectorAll("[data-locate]").forEach((btn) => {
@@ -1162,9 +1270,43 @@ function renderFileItems(items, paneId) {
     };
   });
   bindFileSort(pane, paneId);
+}
+
+function renderFileItems(items, paneId, options = {}) {
+  const pane = $(paneId);
+  const mode = state.settings.list_mode;
+  pane.className = `file-pane mode-${mode}`;
+  if (!options.append) resetThumbLoads();
+  if (options.append) {
+    const added = options.added || [];
+    if (mode === "thumb" || mode === "large") {
+      const gallery = pane.querySelector(".gallery");
+      if (!gallery) return renderFileItems(items, paneId, { keepScroll: options.keepScroll });
+      gallery.insertAdjacentHTML("beforeend", added.map(fileCardHtml).join(""));
+    } else {
+      const table = pane.querySelector("table.file-table");
+      if (!table) return renderFileItems(items, paneId, { keepScroll: options.keepScroll });
+      table.insertAdjacentHTML("beforeend", added.map(fileRowHtml).join(""));
+    }
+    bindFileItems(pane, paneId);
+    fillThumbs(added);
+    return;
+  }
+  if (mode === "thumb" || mode === "large") {
+    const sortBar = paneId === "filePane" ? gallerySortBar() : "";
+    pane.innerHTML = `${sortBar}<div class="gallery ${mode === "large" ? "large" : ""}">${items.map(fileCardHtml).join("")}</div>`;
+  } else {
+    pane.innerHTML = `<table class="file-table">
+      <tr><th class="check-col"><input type="checkbox" data-select-all="${paneId}"></th><th class="thumb-col"></th>${paneId === "filePane" ? `${sortHeader("name", "名称")}${sortHeader("category", "类型")}${sortHeader("size", "大小")}${sortHeader("ctime", "创建时间")}${sortHeader("mtime", "修改时间")}` : "<th>名称</th><th>类型</th><th>大小</th><th>创建时间</th><th>修改时间</th>"}<th>路径</th><th></th></tr>
+      ${items.map(fileRowHtml).join("")}
+    </table>`;
+  }
+  bindFileItems(pane, paneId);
   fillThumbs(items);
-  const located = pane.querySelector(".located");
-  if (located) located.scrollIntoView({ block: "center" });
+  if (!options.keepScroll) {
+    const located = pane.querySelector(".located");
+    if (located) located.scrollIntoView({ block: "center" });
+  }
 }
 
 function findListedItem(path) {
@@ -1636,7 +1778,10 @@ function startPrefetch(bucket, key, loader) {
   if (current && current.key === key) return current.promise;
   const entry = { key, data: null, promise: null };
   entry.promise = loader().then((data) => {
-    if (state.prefetch[bucket] === entry) entry.data = data;
+    if (state.prefetch[bucket] === entry) {
+      entry.data = data;
+      prefetchThumbs(data.items || []);
+    }
     return data;
   }).catch((err) => {
     if (state.prefetch[bucket] === entry) state.prefetch[bucket] = null;
@@ -1684,6 +1829,7 @@ async function loadFiles(reset, options = {}) {
     state.fileOffset = 0;
     state.fileItems = [];
     clearPrefetch("files");
+    resetThumbLoads();
   }
   const limit = pageLimit();
   const sort = state.fileSort || "name";
@@ -1692,7 +1838,7 @@ async function loadFiles(reset, options = {}) {
   $("fileOfficial").href = `https://pan.baidu.com/disk/main#/index?category=all&path=${encodeURIComponent(state.filePath)}`;
   $("fileLayout").classList.toggle("with-tree", state.settings.browse_mode === "tree");
   $("fileTree").classList.toggle("hidden", state.settings.browse_mode !== "tree");
-  const treeTask = state.settings.browse_mode === "tree" ? expandTreeTo(state.filePath) : Promise.resolve();
+  const treeTask = reset && state.settings.browse_mode === "tree" ? expandTreeTo(state.filePath) : Promise.resolve();
   const focus = options.focus || "";
   const offset = reset && !focus ? 0 : state.fileOffset;
   const key = prefetchKey([state.filePath, offset, limit, sort, order, focus]);
@@ -1700,14 +1846,19 @@ async function loadFiles(reset, options = {}) {
   if (!cached) $("fileHint").textContent = `正在加载 ${state.filePath} …`;
   const data = await takePrefetch("files", key, () => api(browseUrl(state.filePath, offset, limit, sort, order, focus)));
   if (token !== state.fileLoadToken) return;
+  const incoming = data.items || [];
   if (focus) {
-    state.fileItems = data.items || [];
+    state.fileItems = incoming;
     state.fileOffset = Number(data.offset || 0) + state.fileItems.length;
   } else {
-    state.fileItems = reset ? (data.items || []) : state.fileItems.concat(data.items || []);
+    state.fileItems = reset ? incoming : state.fileItems.concat(incoming);
     state.fileOffset = state.fileItems.length;
   }
-  renderFileItems(state.fileItems, "filePane");
+  const append = !reset && !focus;
+  const paint = () => renderFileItems(state.fileItems, "filePane", { keepScroll: !reset, append, added: incoming });
+  const scrollSnap = reset ? null : keepScrollDuring(paint);
+  if (reset) paint();
+  if (scrollSnap) restoreScroll(scrollSnap);
   $("fileHint").textContent = `${state.filePath} ｜ 已显示 ${state.fileItems.length} / ${data.total} ｜ 目录 ${data.dir_total} ｜ 文件 ${data.file_total}`;
   setMoreButtons(["btnLoadMore", "btnLoadMoreTop"], !!data.has_more);
   prefetchNextFiles(!!data.has_more);
@@ -1721,6 +1872,42 @@ function setMoreButtons(ids, visible) {
   ids.forEach((id) => {
     if ($(id)) $(id).classList.toggle("hidden", !visible);
   });
+}
+
+function captureScroll() {
+  return {
+    x: window.scrollX,
+    y: window.scrollY,
+    panes: ["filePane", "searchPane", "photoPane", "fileTree"].map((id) => {
+      const el = $(id);
+      return el ? { id, top: el.scrollTop, left: el.scrollLeft } : null;
+    }).filter(Boolean),
+  };
+}
+
+function restoreScroll(snap) {
+  if (!snap) return;
+  const apply = () => {
+    window.scrollTo(snap.x, snap.y);
+    snap.panes.forEach(({ id, top, left }) => {
+      const el = $(id);
+      if (!el) return;
+      el.scrollTop = top;
+      el.scrollLeft = left;
+    });
+  };
+  apply();
+  requestAnimationFrame(apply);
+}
+
+function keepScrollDuring(render) {
+  const snap = captureScroll();
+  if (document.activeElement && typeof document.activeElement.blur === "function") {
+    document.activeElement.blur();
+  }
+  render();
+  restoreScroll(snap);
+  return snap;
 }
 
 function searchParams(offset, limit) {
@@ -1766,9 +1953,13 @@ async function runSearch(reset) {
   const cached = !reset && state.prefetch.search && state.prefetch.search.key === key && state.prefetch.search.data;
   if (!cached) $("searchHint").textContent = "正在搜索…";
   const data = await takePrefetch("search", key, () => api(`/api/search/advanced?${params.toString()}`));
-  state.searchItems = reset ? (data.items || []) : state.searchItems.concat(data.items || []);
+  const incoming = data.items || [];
+  state.searchItems = reset ? incoming : state.searchItems.concat(incoming);
   state.searchOffset = state.searchItems.length;
-  renderFileItems(state.searchItems, "searchPane");
+  const paint = () => renderFileItems(state.searchItems, "searchPane", { keepScroll: !reset, append: !reset, added: incoming });
+  const scrollSnap = reset ? null : keepScrollDuring(paint);
+  if (reset) paint();
+  if (scrollSnap) restoreScroll(scrollSnap);
   $("searchHint").textContent = `共 ${data.total} 条，已显示 ${state.searchItems.length}`;
   setMoreButtons(["btnSearchMore", "btnSearchMoreTop"], !!data.has_more);
   prefetchNextSearch(!!data.has_more);
@@ -1790,7 +1981,7 @@ async function setListPreview(enabled) {
   state.settings.list_preview_enabled = !!enabled;
   syncPreviewToggles();
   await persistPreviewSettings();
-  if (state.view === "files") renderFileItems(state.fileItems, "filePane");
+  if (state.view === "files") rerenderFilePane();
   if (state.view === "search") renderFileItems(state.searchItems, "searchPane");
   if (state.view === "photos") await loadPhotos(true);
 }
@@ -1803,16 +1994,29 @@ async function setClickPreview(enabled) {
 
 $("btnBrowseFolder").onclick = () => { state.settings.browse_mode = "folder"; syncModeButtons(); loadFiles(true); };
 $("btnBrowseTree").onclick = () => { state.settings.browse_mode = "tree"; state.treeReady = false; syncModeButtons(); loadFiles(true); };
-$("btnModeList").onclick = () => { state.settings.list_mode = "list"; syncModeButtons(); renderFileItems(state.fileItems, "filePane"); };
-$("btnModeThumb").onclick = () => { state.settings.list_mode = "thumb"; syncModeButtons(); renderFileItems(state.fileItems, "filePane"); };
-$("btnModeLarge").onclick = () => { state.settings.list_mode = "large"; syncModeButtons(); renderFileItems(state.fileItems, "filePane"); };
+function rerenderFilePane() {
+  renderFileItems(state.fileItems, "filePane");
+  const pref = state.prefetch.files;
+  if (pref && pref.data) prefetchThumbs(pref.data.items || []);
+}
+$("btnModeList").onclick = () => { state.settings.list_mode = "list"; syncModeButtons(); rerenderFilePane(); };
+$("btnModeThumb").onclick = () => { state.settings.list_mode = "thumb"; syncModeButtons(); rerenderFilePane(); };
+$("btnModeLarge").onclick = () => { state.settings.list_mode = "large"; syncModeButtons(); rerenderFilePane(); };
 $("listPreviewToggle").onchange = () => setListPreview($("listPreviewToggle").checked);
 $("clickPreviewToggle").onchange = () => setClickPreview($("clickPreviewToggle").checked);
 $("photoListPreviewToggle").onchange = () => setListPreview($("photoListPreviewToggle").checked);
 $("photoClickPreviewToggle").onchange = () => setClickPreview($("photoClickPreviewToggle").checked);
 $("pageSizeInput").onchange = () => loadFiles(true);
+function backToTop() {
+  window.scrollTo({ top: 0, behavior: "smooth" });
+  ["filePane", "photoPane", "searchPane", "fileTree"].forEach((id) => {
+    const el = $(id);
+    if (el) el.scrollTop = 0;
+  });
+}
 $("btnLoadMore").onclick = () => loadFiles(false);
 $("btnLoadMoreTop").onclick = () => loadFiles(false);
+$("btnFileTop").onclick = backToTop;
 $("btnFileUp").onclick = () => { if (state.filePath !== "/") navigateDir(parentPath(state.filePath)); };
 $("btnTreeUp").onclick = () => { if (state.path !== "/") { state.path = parentPath(state.path); loadTree(); } };
 $("btnAdvSearch").onclick = () => runSearch(true);
@@ -1877,12 +2081,28 @@ $("btnSaveSettings").onclick = async () => {
   } catch (err) { toast(err.message); }
 };
 
+function renderRecentList(items) {
+  const list = $("recentList");
+  const clearBtn = $("btnClearRecents");
+  if (clearBtn) clearBtn.classList.toggle("hidden", !items.length);
+  if (!items.length) {
+    list.innerHTML = `<span class="muted">暂无记录</span>`;
+    return;
+  }
+  list.innerHTML = items.map((x) => `
+    <span class="recent-item">
+      <button type="button" class="recent-jump" data-jump="${escapeHtml(x.path)}" data-isdir="${x.isdir}" title="${escapeHtml(x.path)}">${escapeHtml(x.name)}</button>
+      <button type="button" class="recent-del" data-del-recent="${escapeHtml(x.path)}" title="删除这条记录" aria-label="删除这条记录">×</button>
+    </span>
+  `).join("");
+}
+
 async function loadQuickLists() {
   try {
     const [fav, recent] = await Promise.all([api("/api/favorites"), api("/api/recents")]);
     $("favList").innerHTML = (fav.items || []).map((x) => `<button data-jump="${escapeHtml(x.path)}" data-isdir="${x.isdir}">${escapeHtml(x.name)}</button>`).join("") || `<span class="muted">暂无收藏</span>`;
-    $("recentList").innerHTML = (recent.items || []).map((x) => `<button data-jump="${escapeHtml(x.path)}" data-isdir="${x.isdir}">${escapeHtml(x.name)}</button>`).join("") || `<span class="muted">暂无记录</span>`;
-    document.querySelectorAll("[data-jump]").forEach((btn) => {
+    renderRecentList(recent.items || []);
+    document.querySelectorAll("#favList [data-jump]").forEach((btn) => {
       btn.onclick = () => jumpToPath(btn.dataset.jump, btn.dataset.isdir === "1" || btn.dataset.isdir === "true");
     });
   } catch (err) {
@@ -1953,29 +2173,8 @@ function prefetchNextPhotos(hasMore) {
   startPrefetch("photos", key, () => api(photoUrl(offset, limit)));
 }
 
-async function loadPhotos(reset) {
-  if (reset) {
-    state.photoOffset = 0;
-    state.photoItems = [];
-    clearPrefetch("photos");
-  }
-  const limit = Number($("pageSizeInput")?.value || 100);
-  const key = prefetchKey([state.photoGroup, state.photoOffset, limit]);
-  const cached = !reset && state.prefetch.photos && state.prefetch.photos.key === key && state.prefetch.photos.data;
-  if (!cached) $("photoHint").textContent = "正在加载图片墙…";
-  const data = await takePrefetch("photos", key, () => api(photoUrl(state.photoOffset, limit)));
-  state.photoItems = reset ? (data.items || []) : state.photoItems.concat(data.items || []);
-  state.photoOffset = state.photoItems.length;
-  const groups = {};
-  state.photoItems.forEach((item) => {
-    const key = item.group_key || "未分组";
-    (groups[key] ||= []).push(item);
-  });
-  $("photoPane").innerHTML = Object.entries(groups).map(([key, items]) => `
-    <section class="photo-group">
-      <h3>${escapeHtml(key)} · ${items.length}</h3>
-      <div class="gallery">${items.map((item) => `
-        <div class="gallery-card" data-path="${escapeHtml(item.path)}" data-isdir="0" data-fsid="${item.fs_id}">
+function photoCardHtml(item) {
+  return `<div class="gallery-card" data-path="${escapeHtml(item.path)}" data-isdir="0" data-fsid="${item.fs_id}">
           <div class="thumb-cell gallery-fallback" data-fsid="${item.fs_id}">图片</div>
           <div class="dup-path">${escapeHtml(item.name)}</div>
           <div class="dup-dir">${escapeHtml(item.parent)}</div>
@@ -1984,30 +2183,90 @@ async function loadPhotos(reset) {
             <a href="${downloadHref(item)}">下载</a>
             <button data-locate="${escapeHtml(item.path)}">定位</button>
           </div>
-        </div>`).join("")}</div>
-    </section>`).join("") || `<p class="muted">没有图片</p>`;
-  $("photoPane").querySelectorAll(".gallery-card").forEach((card) => {
+        </div>`;
+}
+
+function bindPhotoCards(root) {
+  root.querySelectorAll(".gallery-card").forEach((card) => {
     card.onclick = (ev) => {
       if (ev.target.closest("a, input, button")) return;
       openPreview(state.photoItems.find((x) => x.path === card.dataset.path));
     };
   });
-  $("photoPane").querySelectorAll("[data-select]").forEach((box) => {
+  root.querySelectorAll("[data-select]").forEach((box) => {
     box.onchange = () => {
       if (box.checked) state.fileSelected.add(box.dataset.select);
       else state.fileSelected.delete(box.dataset.select);
     };
   });
-  $("photoPane").querySelectorAll("[data-locate]").forEach((btn) => {
+  root.querySelectorAll("[data-locate]").forEach((btn) => {
     btn.onclick = (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
       locateInTree(btn.dataset.locate);
     };
   });
+}
+
+function renderPhotoItems(items) {
+  const groups = {};
+  items.forEach((item) => {
+    const key = item.group_key || "未分组";
+    (groups[key] ||= []).push(item);
+  });
+  $("photoPane").innerHTML = Object.entries(groups).map(([key, groupItems]) => `
+    <section class="photo-group" data-group="${escapeHtml(key)}">
+      <h3>${escapeHtml(key)} · ${groupItems.length}</h3>
+      <div class="${photoGalleryClass()}">${groupItems.map(photoCardHtml).join("")}</div>
+    </section>`).join("") || `<p class="muted">没有图片</p>`;
+  bindPhotoCards($("photoPane"));
+}
+
+function appendPhotoItems(items) {
+  const pane = $("photoPane");
+  if (!pane.querySelector(".photo-group") && items.length) {
+    renderPhotoItems(state.photoItems);
+    return;
+  }
+  items.forEach((item) => {
+    const key = item.group_key || "未分组";
+    let section = [...pane.querySelectorAll(".photo-group")].find((el) => el.dataset.group === key);
+    if (!section) {
+      pane.insertAdjacentHTML("beforeend", `<section class="photo-group" data-group="${escapeHtml(key)}"><h3>${escapeHtml(key)} · 0</h3><div class="${photoGalleryClass()}"></div></section>`);
+      section = pane.lastElementChild;
+    }
+    section.querySelector(".gallery").insertAdjacentHTML("beforeend", photoCardHtml(item));
+    const count = section.querySelectorAll(".gallery-card").length;
+    section.querySelector("h3").textContent = `${key} · ${count}`;
+  });
+  bindPhotoCards(pane);
+}
+
+async function loadPhotos(reset) {
+  if (reset) {
+    state.photoOffset = 0;
+    state.photoItems = [];
+    clearPrefetch("photos");
+    resetThumbLoads();
+  }
+  const limit = Number($("pageSizeInput")?.value || 100);
+  const key = prefetchKey([state.photoGroup, state.photoOffset, limit]);
+  const cached = !reset && state.prefetch.photos && state.prefetch.photos.key === key && state.prefetch.photos.data;
+  if (!cached) $("photoHint").textContent = "正在加载图片墙…";
+  const data = await takePrefetch("photos", key, () => api(photoUrl(state.photoOffset, limit)));
+  const incoming = data.items || [];
+  state.photoItems = reset ? incoming : state.photoItems.concat(incoming);
+  state.photoOffset = state.photoItems.length;
+  const paint = () => {
+    if (reset) renderPhotoItems(state.photoItems);
+    else appendPhotoItems(incoming);
+  };
+  const scrollSnap = reset ? null : keepScrollDuring(paint);
+  if (reset) paint();
   $("photoHint").textContent = `共 ${data.total} 张，已显示 ${state.photoItems.length}，按${state.photoGroup === "dir" ? "目录" : "日期"}分组`;
   setMoreButtons(["btnPhotoMore", "btnPhotoMoreTop"], !!data.has_more);
-  fillThumbs(state.photoItems);
+  fillThumbs(reset ? state.photoItems : incoming);
+  if (scrollSnap) restoreScroll(scrollSnap);
   prefetchNextPhotos(!!data.has_more);
 }
 
@@ -2047,6 +2306,31 @@ async function loadLogs() {
   ], data.items || []);
 }
 
+$("recentList").onclick = async (ev) => {
+  const del = ev.target.closest("[data-del-recent]");
+  if (del) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    try {
+      await api("/api/recents/delete", { method: "POST", body: JSON.stringify({ path: del.dataset.delRecent }) });
+      await loadQuickLists();
+    } catch (err) {
+      toast(err.message);
+    }
+    return;
+  }
+  const jump = ev.target.closest("[data-jump]");
+  if (jump) jumpToPath(jump.dataset.jump, jump.dataset.isdir === "1" || jump.dataset.isdir === "true");
+};
+$("btnClearRecents").onclick = async () => {
+  try {
+    await api("/api/recents/clear", { method: "POST", body: JSON.stringify({}) });
+    toast("已清空最近访问");
+    await loadQuickLists();
+  } catch (err) {
+    toast(err.message);
+  }
+};
 $("btnFavCurrent").onclick = async () => {
   const data = await api("/api/favorites/toggle", { method: "POST", body: JSON.stringify({ path: state.filePath, name: state.filePath.split("/").pop() || "/", isdir: true }) });
   toast(data.starred ? "已收藏" : "已取消收藏");
@@ -2098,6 +2382,9 @@ $("btnNextPreview").onclick = () => {
   state.previewIndex = (state.previewIndex + 1) % state.previewList.length;
   openPreview(state.previewList[state.previewIndex]);
 };
+$("btnPhotoSizeSmall").onclick = () => applyPhotoSize("small");
+$("btnPhotoSizeMedium").onclick = () => applyPhotoSize("medium");
+$("btnPhotoSizeLarge").onclick = () => applyPhotoSize("large");
 $("btnPhotoDate").onclick = () => { state.photoGroup = "date"; loadPhotos(true); };
 $("btnPhotoDir").onclick = () => { state.photoGroup = "dir"; loadPhotos(true); };
 $("btnPhotoTaken").onclick = async () => {
@@ -2108,6 +2395,7 @@ $("btnPhotoTaken").onclick = async () => {
 };
 $("btnPhotoMore").onclick = () => loadPhotos(false);
 $("btnPhotoMoreTop").onclick = () => loadPhotos(false);
+$("btnPhotoTop").onclick = backToTop;
 $("btnRecycleRefresh").onclick = loadRecycle;
 $("btnRecycleRestore").onclick = async () => {
   const fs_ids = [...state.recycleSelected];
