@@ -1,0 +1,411 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>百度网盘控制台</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="logo">PAN</div>
+      <div>
+        <strong>百度网盘控制台</strong>
+        <span class="brand-sub">浏览<br />搜索<br />占用分析</span>
+      </div>
+    </div>
+    <nav>
+      <div class="nav-group">文件浏览</div>
+      <button data-view="files" class="nav-btn active">文件</button>
+      <button data-view="search" class="nav-btn">搜索</button>
+      <button data-view="photos" class="nav-btn">图片墙</button>
+      <button data-view="recycle" class="nav-btn">回收站</button>
+      <div class="nav-group">占用分析</div>
+      <button data-view="overview" class="nav-btn">总览</button>
+      <button data-view="tree" class="nav-btn">目录占用</button>
+      <button data-view="types" class="nav-btn">类型分布</button>
+      <button data-view="large" class="nav-btn">大文件</button>
+      <button data-view="dups" class="nav-btn">重复文件</button>
+      <button data-view="clean" class="nav-btn">清理建议</button>
+      <div class="nav-group">系统</div>
+      <button data-view="logs" class="nav-btn">操作日志</button>
+      <button data-view="settings" class="nav-btn">设置</button>
+    </nav>
+    <div class="side-foot">
+      <div id="sideUser">未授权</div>
+      <div id="sideQuota" class="muted"></div>
+    </div>
+  </aside>
+
+  <main>
+    <header class="topbar">
+      <div>
+        <h1 id="pageTitle">文件</h1>
+        <p id="pageDesc" class="muted">按目录浏览网盘。可切换分层或树状视图，并选择列表、缩略或大图。</p>
+      </div>
+      <div class="top-actions">
+        <input id="searchBox" type="search" placeholder="搜索文件名或路径" />
+        <button id="btnScan" class="primary">开始扫描</button>
+        <button id="btnPause">暂停</button>
+        <button id="btnResume">继续</button>
+      </div>
+    </header>
+
+    <section id="scanBanner" class="banner hidden"></section>
+    <section id="scanLive" class="card scan-live hidden">
+      <div class="scan-live-head">
+        <h2>扫描滚动窗口</h2>
+        <span id="scanRate" class="muted"></span>
+      </div>
+      <div id="scanFeed" class="scan-feed"></div>
+    </section>
+
+    <section id="view-files" class="view">
+      <article class="card">
+        <div class="file-toolbar">
+          <div class="crumb-row">
+            <button id="btnFileUp">返回上一层</button>
+            <div class="crumb" id="fileCrumb"></div>
+          </div>
+          <div class="toolbar-group">
+            <div class="seg" role="group" aria-label="浏览方式">
+              <span class="seg-label">浏览</span>
+              <button id="btnBrowseFolder">分层</button>
+              <button id="btnBrowseTree" class="active">树状</button>
+            </div>
+            <div class="seg" role="group" aria-label="显示方式">
+              <span class="seg-label">显示</span>
+              <button id="btnModeList" class="active">列表</button>
+              <button id="btnModeThumb">缩略</button>
+              <button id="btnModeLarge">大图</button>
+            </div>
+            <label class="inline nowrap">每页 <input id="pageSizeInput" type="number" min="20" max="500" value="100" /></label>
+            <label class="inline nowrap"><input id="listPreviewToggle" type="checkbox" /> 列表预览</label>
+            <label class="inline nowrap"><input id="clickPreviewToggle" type="checkbox" checked /> 点击预览</label>
+          </div>
+          <div class="toolbar-group">
+            <a id="fileOfficial" class="btn" href="#" target="_blank" rel="noreferrer">打开官方页面</a>
+            <button id="btnFavCurrent">收藏当前目录</button>
+            <button id="btnCopyPath">复制路径</button>
+            <button id="btnDownloadSel">下载所选</button>
+            <button id="btnMoveSel">移动所选</button>
+            <button id="btnRenameSel">重命名所选</button>
+          </div>
+        </div>
+        <div class="quick-lists">
+          <div><b>收藏夹</b><div id="favList" class="chip-list"></div></div>
+          <div><b>最近访问</b><div id="recentList" class="chip-list"></div></div>
+        </div>
+        <p id="fileHint" class="muted"></p>
+        <div class="row load-more-bar">
+          <button id="btnLoadMoreTop" class="hidden">继续加载下一批</button>
+        </div>
+        <div id="fileLayout" class="file-layout">
+          <aside id="fileTree" class="file-tree hidden"></aside>
+          <div id="filePane" class="file-pane"></div>
+        </div>
+        <div class="row load-more-bar">
+          <button id="btnLoadMore" class="hidden">继续加载下一批</button>
+        </div>
+      </article>
+    </section>
+
+    <section id="view-search" class="view hidden">
+      <article class="card">
+        <div class="search-grid">
+          <label>关键词<input id="advQ" placeholder="文件名、路径、扩展名或正则" /></label>
+          <label>模式
+            <select id="advMode">
+              <option value="fuzzy">模糊匹配</option>
+              <option value="exact">精确文件名</option>
+              <option value="prefix">前缀</option>
+              <option value="path">路径包含</option>
+              <option value="ext">扩展名</option>
+              <option value="regex">正则</option>
+            </select>
+          </label>
+          <label>目录范围<input id="advPath" value="/" /></label>
+          <label>类型
+            <select id="advCategory">
+              <option value="">全部</option>
+              <option value="1">视频</option>
+              <option value="2">音频</option>
+              <option value="3">图片</option>
+              <option value="4">文档</option>
+              <option value="5">应用</option>
+              <option value="6">其他</option>
+              <option value="7">种子</option>
+            </select>
+          </label>
+          <label>扩展名<input id="advExt" placeholder="如 mp4" /></label>
+          <label>最小 MB<input id="advMin" type="number" min="0" step="0.1" /></label>
+          <label>最大 MB<input id="advMax" type="number" min="0" step="0.1" /></label>
+          <label>修改起始<input id="advFrom" type="date" /></label>
+          <label>修改截止<input id="advTo" type="date" /></label>
+          <label>排序
+            <select id="advSort">
+              <option value="mtime">修改时间</option>
+              <option value="size">大小</option>
+              <option value="name">名称</option>
+            </select>
+          </label>
+        </div>
+        <div class="row">
+          <button id="btnAdvSearch" class="primary">搜索</button>
+          <button id="btnDownloadSearch">下载所选</button>
+          <button id="btnSearchMoreTop" class="hidden">继续加载下一批</button>
+        </div>
+        <p id="searchHint" class="muted"></p>
+        <div id="searchPane"></div>
+        <div class="row load-more-bar">
+          <button id="btnSearchMore" class="hidden">继续加载下一批</button>
+        </div>
+      </article>
+    </section>
+
+    <section id="view-photos" class="view hidden">
+      <article class="card">
+        <div class="toolbar-group">
+          <button id="btnPhotoDate">按拍摄/修改日期</button>
+          <button id="btnPhotoDir">按目录</button>
+          <button id="btnPhotoTaken">拉取拍摄时间</button>
+          <label class="inline nowrap"><input id="photoListPreviewToggle" type="checkbox" /> 列表预览</label>
+          <label class="inline nowrap"><input id="photoClickPreviewToggle" type="checkbox" checked /> 点击预览</label>
+          <button id="btnDownloadPhotos">下载所选</button>
+          <button id="btnPhotoMoreTop" class="hidden">继续加载下一批</button>
+        </div>
+        <p id="photoHint" class="muted"></p>
+        <div id="photoPane"></div>
+        <div class="row load-more-bar">
+          <button id="btnPhotoMore" class="hidden">继续加载下一批</button>
+        </div>
+      </article>
+    </section>
+
+    <section id="view-recycle" class="view hidden">
+      <article class="card">
+        <div class="row">
+          <button id="btnRecycleRefresh">刷新回收站</button>
+          <button id="btnRecycleRestore" class="primary">恢复所选</button>
+        </div>
+        <p class="muted">回收站文件保留约 10 天。恢复后会再跑一次增量更新，把文件写回本地索引。</p>
+        <div id="recyclePane"></div>
+      </article>
+    </section>
+
+    <section id="view-logs" class="view hidden">
+      <article class="card">
+        <div class="row">
+          <select id="logKind">
+            <option value="">全部</option>
+            <option value="sync">增量更新</option>
+            <option value="file">文件操作</option>
+            <option value="recycle">回收站</option>
+            <option value="favorite">收藏</option>
+            <option value="auth">登录授权</option>
+            <option value="browse">目录浏览</option>
+            <option value="search">搜索</option>
+            <option value="scan">扫描</option>
+            <option value="settings">设置</option>
+          </select>
+          <button id="btnLogRefresh">刷新</button>
+        </div>
+        <table id="logTable"></table>
+      </article>
+    </section>
+
+    <section id="view-settings" class="view hidden">
+      <article class="card">
+        <h2>浏览与同步</h2>
+        <label class="inline"><input id="setListPreview" type="checkbox" /> 列表上显示缩略图预览</label>
+        <label class="inline"><input id="setClickPreview" type="checkbox" checked /> 点击文件时打开预览</label>
+        <label>每页数量<input id="setPageSize" type="number" min="20" max="500" value="100" /></label>
+        <label>默认可视
+          <select id="setListMode">
+            <option value="list">列表</option>
+            <option value="thumb">缩略</option>
+            <option value="large">大图</option>
+          </select>
+        </label>
+        <label>默认浏览
+          <select id="setBrowseMode">
+            <option value="tree">树状视图</option>
+            <option value="folder">分层进入</option>
+          </select>
+        </label>
+        <label class="inline"><input id="setSync" type="checkbox" checked /> 首次全量扫描后定时增量更新</label>
+        <label>增量间隔（分钟）<input id="setSyncMin" type="number" min="5" value="30" /></label>
+        <div class="row">
+          <button id="btnSaveSettings" class="primary">保存设置</button>
+          <button id="btnSyncNow">立即增量更新</button>
+        </div>
+        <p id="syncHint" class="muted"></p>
+      </article>
+
+      <div id="authSection" class="grid-2 auth-grid">
+        <article class="card">
+          <h2>接入授权</h2>
+          <ol class="steps">
+            <li>打开 <a href="https://pan.baidu.com/union" target="_blank" rel="noreferrer">百度网盘开放平台</a>，完成个人认证。</li>
+            <li>创建应用，用途选「个人使用」，类别选软件。</li>
+            <li>复制 AppKey、SecretKey。</li>
+            <li>授权时务必选择<strong>全盘授权</strong>，否则只能看到应用专属目录。</li>
+          </ol>
+          <label>AppKey<input id="appKey" autocomplete="off" /></label>
+          <label>SecretKey<input id="appSecret" type="password" autocomplete="off" placeholder="已保存则留空" /></label>
+          <label>新的访问密码<input id="setPassword" type="password" placeholder="留空表示不修改访问密码" /></label>
+          <p class="muted">访问密码和 AppKey、SecretKey 必须一起保存。清除访问密码时，会同时清除授权配置。</p>
+          <details class="advanced">
+            <summary>回调地址 redirect_uri（授权链接才需要）</summary>
+            <p class="muted">redirect_uri 是百度授权完成后把结果送回来的地址。设备码扫码登录不使用它。填 <code>oob</code> 时，百度会停在自己的成功页，需要把 token 或授权码复制回来。如果开放平台应用里登记了当前站点地址，可改成该地址，授权后会自动回到本页并完成登录。</p>
+            <label>回调地址 redirect_uri<input id="redirectUri" value="oob" /></label>
+            <button id="btnUseSiteRedirect" type="button">改用当前站点地址</button>
+          </details>
+          <div class="row">
+            <button id="btnSaveCfg" class="primary">保存应用配置</button>
+            <button id="btnClearPassword">清除访问密码和授权</button>
+            <button id="btnDemo">先看演示数据</button>
+          </div>
+        </article>
+
+        <article class="card">
+          <h2>授权登录</h2>
+          <p class="muted">推荐设备码：页面出二维码，手机百度 App 扫码后会自动完成，不用回填。Token 只存在本机 <code>data/config.json</code>。</p>
+          <div class="row">
+            <button id="btnDevice" class="primary">设备码扫码登录</button>
+            <button id="btnLinks">生成授权链接</button>
+          </div>
+          <div id="deviceBox" class="device hidden">
+            <img id="qrImg" alt="授权二维码" />
+            <div>
+              <div>用户码：<strong id="userCode"></strong></div>
+              <a id="verifyLink" href="#" target="_blank" rel="noreferrer">打开授权页</a>
+              <p class="muted" id="deviceHint">等待扫码确认…</p>
+            </div>
+          </div>
+          <div id="linkBox" class="links hidden"></div>
+          <details class="advanced">
+            <summary>手动粘贴 Token 或授权码</summary>
+            <p class="muted">只有回调地址是 <code>oob</code>，或自动回跳失败时才需要这里。</p>
+            <label>粘贴 Access Token 或授权成功后的完整地址
+              <textarea id="tokenRaw" rows="3" placeholder="access_token=... 或 https://openapi.baidu.com/oauth/2.0/login_success#access_token=..."></textarea>
+            </label>
+            <div class="row">
+              <button id="btnSaveToken" class="primary">保存 Token</button>
+            </div>
+            <label>或粘贴授权码 / 回调地址（目录授权）
+              <textarea id="codeRaw" rows="2" placeholder="code=... 或回调 URL"></textarea>
+            </label>
+            <button id="btnSaveCode">用授权码换 Token</button>
+          </details>
+          <div class="row">
+            <button id="btnLogout">退出授权</button>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <section id="view-overview" class="view hidden">
+      <div class="stats" id="statCards"></div>
+      <div class="grid-2">
+        <article class="card">
+          <h2>一级目录占用</h2>
+          <canvas id="treemap" width="860" height="420"></canvas>
+        </article>
+        <article class="card">
+          <h2>占用最大的目录</h2>
+          <div id="topDirs"></div>
+        </article>
+      </div>
+    </section>
+
+    <section id="view-tree" class="view hidden">
+      <article class="card">
+        <div class="crumb-row">
+          <button id="btnTreeUp">返回上一层</button>
+          <div class="crumb" id="crumb"></div>
+        </div>
+        <p id="treeHint" class="muted"></p>
+        <canvas id="treemapTree" width="1100" height="280"></canvas>
+        <table id="treeTable"></table>
+      </article>
+    </section>
+
+    <section id="view-types" class="view hidden">
+      <div class="grid-2">
+        <article class="card"><h2>官方分类</h2><div id="catBars"></div></article>
+        <article class="card"><h2>扩展名 Top</h2><div id="extBars"></div></article>
+        <article class="card"><h2>文件体积分布</h2><div id="sizeBars"></div></article>
+        <article class="card"><h2>修改时间分布</h2><div id="ageBars"></div></article>
+      </div>
+    </section>
+
+    <section id="view-large" class="view hidden">
+      <article class="card">
+        <div class="row">
+          <label>最小体积 GB <input id="minGb" type="number" value="1" min="0.1" step="0.1" /></label>
+          <button id="btnLarge">刷新</button>
+          <a class="btn" href="/api/export.csv?kind=large">导出 CSV</a>
+          <button id="btnDeleteLarge" class="danger">删除所选</button>
+        </div>
+        <p id="largeSummary" class="muted"></p>
+        <table id="largeTable"></table>
+      </article>
+    </section>
+
+    <section id="view-dups" class="view hidden">
+      <article class="card">
+        <div class="row">
+          <a class="btn" href="/api/export.csv?kind=duplicates">导出 CSV</a>
+          <button id="btnDeleteDups" class="danger">删除所选副本</button>
+        </div>
+        <p id="dupSummary" class="muted"></p>
+        <p class="muted">每一组是同一份内容的多个存放位置。默认保留最新的一份，其余标成副本，并写明它和哪条路径重复。</p>
+        <div id="dupList"></div>
+        <h2 style="margin-top:22px">同名同大小的疑似重复</h2>
+        <p class="muted">文件名和大小相同，但云端哈希无法确证为同一文件，删除前请人工核对。</p>
+        <div id="dupNameList"></div>
+      </article>
+    </section>
+
+    <section id="view-clean" class="view hidden">
+      <div class="stats" id="cleanStats"></div>
+      <div id="cleanNotes" class="banner"></div>
+      <div class="grid-2">
+        <article class="card"><h2>临时/未完成下载</h2><div id="cleanTemps"></div></article>
+        <article class="card"><h2>安装包 / 镜像</h2><div id="cleanInstallers"></div></article>
+        <article class="card"><h2>压缩包</h2><div id="cleanArchives"></div></article>
+        <article class="card"><h2>两年以上的视频</h2><div id="cleanVideos"></div></article>
+      </div>
+      <article class="card">
+        <h2>空目录</h2>
+        <div id="cleanEmpty"></div>
+      </article>
+    </section>
+
+  </main>
+
+  <div id="previewMask" class="modal hidden">
+    <div class="modal-card preview-card">
+      <div class="row">
+        <b id="previewTitle">预览</b>
+        <button id="btnPrevPreview">上一个</button>
+        <button id="btnNextPreview">下一个</button>
+        <button id="btnZoomOut" disabled>缩小</button>
+        <button id="btnZoomIn" disabled>放大</button>
+        <button id="btnZoomReset" disabled>复位</button>
+        <span id="previewZoomLabel" class="muted">100%</span>
+        <a id="previewDownload" class="btn" href="#">下载</a>
+        <a id="previewOfficial" class="btn" href="#" target="_blank" rel="noreferrer">官方页面</a>
+        <button id="btnClosePreview">关闭</button>
+      </div>
+      <div id="previewMeta" class="preview-meta"></div>
+      <div id="previewBody" class="preview-body"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

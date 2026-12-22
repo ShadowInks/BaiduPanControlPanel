@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>初始设置</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      min-height: 100%;
+      background: #0f1412;
+      color: #e7efe9;
+      font-family: "IBM Plex Sans", "Noto Sans SC", "Source Han Sans SC", sans-serif;
+    }
+    body { display: grid; place-items: center; padding: 24px; }
+    main { width: min(420px, 100%); }
+    h1 { margin: 0 0 8px; font-size: 22px; font-weight: 650; }
+    p { margin: 0 0 18px; color: #93a399; font-size: 14px; line-height: 1.5; }
+    form { display: grid; gap: 12px; }
+    label { display: grid; gap: 6px; font-size: 13px; color: #93a399; }
+    input {
+      width: 100%;
+      padding: 10px 12px;
+      border: 1px solid #2d3b34;
+      border-radius: 10px;
+      background: #101613;
+      color: #e7efe9;
+      font-size: 15px;
+    }
+    button {
+      padding: 10px 12px;
+      border: 0;
+      border-radius: 10px;
+      background: #d7a441;
+      color: #1a1408;
+      font-size: 15px;
+      font-weight: 650;
+      cursor: pointer;
+    }
+    #setupError { margin: 12px 0 0; color: #d36b5f; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>初始设置</h1>
+    <p>访问密码和百度网盘 AppKey、SecretKey 必须一起设置，完成后才能进入系统。</p>
+    <form id="setupForm">
+      <label>访问密码<input id="setupPassword" type="password" autocomplete="new-password" /></label>
+      <label>AppKey<input id="setupAppKey" autocomplete="off" /></label>
+      <label>SecretKey<input id="setupAppSecret" type="password" autocomplete="off" /></label>
+      <button type="submit">保存并进入</button>
+    </form>
+    <p id="setupError" hidden></p>
+  </main>
+  <script>
+    const form = document.getElementById("setupForm");
+    const error = document.getElementById("setupError");
+    function clientLog(event, detail) {
+      fetch("/api/client-log", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ events: [{ event, ts: Date.now(), page: "setup", ...(detail || {}) }] }),
+        keepalive: true,
+      }).catch(() => {});
+    }
+    clientLog("page", { href: location.pathname });
+    form.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      error.hidden = true;
+      const started = performance.now();
+      clientLog("setup_submit", { app_key_filled: Boolean(document.getElementById("setupAppKey").value) });
+      try {
+        const res = await fetch("/api/setup", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            password: document.getElementById("setupPassword").value,
+            app_key: document.getElementById("setupAppKey").value,
+            app_secret: document.getElementById("setupAppSecret").value,
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        clientLog("setup_result", {
+          status: res.status,
+          ok: res.ok,
+          duration_ms: Math.round((performance.now() - started) * 100) / 100,
+          request_id: res.headers.get("x-request-id") || "",
+          detail: data.detail || "",
+        });
+        if (!res.ok) throw new Error(data.detail || "初始设置失败");
+        location.replace("/");
+      } catch (err) {
+        error.hidden = false;
+        error.textContent = err.message || "初始设置失败";
+      }
+    });
+  </script>
+</body>
+</html>

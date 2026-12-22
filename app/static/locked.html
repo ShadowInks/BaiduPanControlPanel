@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>系统已锁定</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      min-height: 100%;
+      background: #0f1412;
+      color: #e7efe9;
+      font-family: "IBM Plex Sans", "Noto Sans SC", "Source Han Sans SC", sans-serif;
+    }
+    body { display: grid; place-items: center; padding: 24px; }
+    main { width: min(420px, 100%); }
+    h1 { margin: 0 0 8px; font-size: 22px; }
+    p { margin: 0; color: #93a399; font-size: 14px; line-height: 1.6; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>系统已锁定</h1>
+    <p>配置文件读取失败，已拒绝免密访问。请在服务器上修复 data/config.json 后重试。</p>
+  </main>
+</body>
+</html>

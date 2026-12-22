@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>访问验证</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      min-height: 100%;
+      background: #0f1412;
+      color: #e7efe9;
+      font-family: "IBM Plex Sans", "Noto Sans SC", "Source Han Sans SC", sans-serif;
+    }
+    body {
+      display: grid;
+      place-items: center;
+      padding: 24px;
+    }
+    main {
+      width: min(360px, 100%);
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 22px;
+      font-weight: 650;
+    }
+    p {
+      margin: 0 0 18px;
+      color: #93a399;
+      font-size: 14px;
+      line-height: 1.5;
+    }
+    form { display: grid; gap: 12px; }
+    input {
+      width: 100%;
+      padding: 10px 12px;
+      border: 1px solid #2d3b34;
+      border-radius: 10px;
+      background: #101613;
+      color: #e7efe9;
+      font-size: 15px;
+    }
+    button {
+      padding: 10px 12px;
+      border: 0;
+      border-radius: 10px;
+      background: #d7a441;
+      color: #1a1408;
+      font-size: 15px;
+      font-weight: 650;
+      cursor: pointer;
+    }
+    #loginError {
+      margin: 12px 0 0;
+      color: #d36b5f;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>访问验证</h1>
+    <p>请输入访问密码后继续。</p>
+    <form id="loginForm">
+      <input id="loginPassword" type="password" autocomplete="current-password" autofocus />
+      <button type="submit">进入</button>
+    </form>
+    <p id="loginError" hidden></p>
+  </main>
+  <script>
+    const form = document.getElementById("loginForm");
+    const input = document.getElementById("loginPassword");
+    const error = document.getElementById("loginError");
+    function clientLog(event, detail) {
+      fetch("/api/client-log", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ events: [{ event, ts: Date.now(), page: "login", ...(detail || {}) }] }),
+        keepalive: true,
+      }).catch(() => {});
+    }
+    clientLog("page", { href: location.pathname });
+    form.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      error.hidden = true;
+      const started = performance.now();
+      clientLog("login_submit", {});
+      try {
+        const res = await fetch("/api/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ password: input.value }),
+        });
+        const data = await res.json().catch(() => ({}));
+        clientLog("login_result", {
+          status: res.status,
+          ok: res.ok,
+          duration_ms: Math.round((performance.now() - started) * 100) / 100,
+          request_id: res.headers.get("x-request-id") || "",
+          detail: data.detail || "",
+        });
+        if (!res.ok) throw new Error(data.detail || "访问密码不正确");
+        location.replace("/");
+      } catch (err) {
+        error.hidden = false;
+        error.textContent = err.message || "访问密码不正确";
+        input.select();
+      }
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,1329 @@
+from __future__ import annotations
+
+import hashlib
+import hmac
+import re
+import secrets
+import threading
+import time
+from collections import defaultdict, deque
+from typing import Any
+from urllib.parse import parse_qs, quote, urlparse
+
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from . import analyzer, applog, baidu, browse, config, db, library, preview
+from .paths import DATA_DIR, STATIC_DIR
+from .scanner import scanner
+from .syncer import syncer
+
+app = FastAPI(title="百度网盘容量分析", docs_url=None, redoc_url=None, openapi_url=None)
+applog.setup()
+app.add_middleware(applog.AccessLogMiddleware)
+db.init()
+
+
+_LOGIN_WINDOW = 15 * 60
+_LOGIN_MAX_FAILS = 8
+_LOGIN_MAX_IPS = 4096
+_SESSION_TTL = 7 * 24 * 3600
+_login_fails: dict[str, deque[float]] = defaultdict(deque)
+_login_lock = threading.Lock()
+_login_sem = threading.BoundedSemaphore(4)
+_session_lock = threading.Lock()
+
+_EXPORT_KINDS = {"files", "large", "duplicates"}
+_UNSAFE_INLINE_TYPES = {
+    "text/html",
+    "application/xhtml+xml",
+    "image/svg+xml",
+    "text/xml",
+    "application/xml",
+    "text/javascript",
+    "application/javascript",
+    "application/x-javascript",
+    "text/ecmascript",
+    "application/x-shockwave-flash",
+}
+_UNSAFE_INLINE_EXTS = {
+    ".html", ".htm", ".xhtml", ".svg", ".svgz", ".xml", ".xsl", ".xslt",
+    ".mhtml", ".mht", ".js", ".mjs", ".swf",
+}
+_PLAIN_TEXT_PREVIEW_EXTS = {".txt", ".md", ".json", ".csv", ".log"}
+_HTML_NO_STORE = {"/", "/static/login.html", "/static/index.html", "/static/setup.html", "/static/locked.html"}
+_HASHED_ASSETS = {"/static/app.js": "app.js", "/static/style.css": "style.css"}
+_asset_hash_cache: dict[str, tuple[int, int, str]] = {}
+_asset_hash_lock = threading.Lock()
+_APP_JS_SRC_RE = re.compile(r'src="/static/app\.js(?:\?v=[^"]*)?"')
+
+
+def _apply_security_headers(response) -> None:
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+
+
+def static_asset_hash(name: str) -> str:
+    path = STATIC_DIR / name
+    stat = path.stat()
+    with _asset_hash_lock:
+        hit = _asset_hash_cache.get(name)
+        if hit and hit[0] == stat.st_mtime_ns and hit[1] == stat.st_size:
+            return hit[2]
+    digest = hashlib.md5(path.read_bytes()).hexdigest()
+    with _asset_hash_lock:
+        _asset_hash_cache[name] = (stat.st_mtime_ns, stat.st_size, digest)
+    return digest
+
+
+def render_index_html() -> str:
+    html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    css_hash = static_asset_hash("style.css")
+    js_hash = static_asset_hash("app.js")
+    html = html.replace('href="/static/style.css"', f'href="/static/style.css?v={css_hash}"')
+    html = _APP_JS_SRC_RE.sub(f'src="/static/app.js?v={js_hash}"', html)
+    return html
+
+
+def _apply_cache_headers(request: Request, response) -> None:
+    path = request.url.path
+    if path in _HTML_NO_STORE:
+        response.headers["Cache-Control"] = "no-store"
+        return
+    asset = _HASHED_ASSETS.get(path)
+    if not asset:
+        return
+    requested = request.query_params.get("v") or ""
+    if requested and requested == static_asset_hash(asset):
+        response.headers["Cache-Control"] = "private, max-age=31536000, immutable"
+    else:
+        response.headers["Cache-Control"] = "no-cache"
+
+
+def _access_mode() -> str:
+    try:
+        cfg = config.load()
+    except config.ConfigError:
+        return "locked"
+    if not config.password_ready(cfg) or not config.auth_config_ready(cfg):
+        return "setup"
+    return "auth"
+
+
+@app.middleware("http")
+async def gate(request: Request, call_next):
+    path = request.url.path
+    mode = _access_mode()
+    if mode == "locked":
+        open_paths = {"/", "/api/session", "/api/client-log", "/static/locked.html"}
+        if path in open_paths:
+            response = await call_next(request)
+            _apply_cache_headers(request, response)
+            _apply_security_headers(response)
+            return response
+        response = JSONResponse({"detail": "配置读取失败，系统已锁定"}, status_code=503)
+        _apply_security_headers(response)
+        return response
+    if mode == "setup":
+        open_paths = {"/", "/api/session", "/api/setup", "/api/client-log", "/static/setup.html"}
+        if path in open_paths:
+            response = await call_next(request)
+            _apply_cache_headers(request, response)
+            _apply_security_headers(response)
+            return response
+        response = JSONResponse({"detail": "请先同时设置访问密码和授权配置"}, status_code=401)
+        _apply_security_headers(response)
+        return response
+    open_paths = {"/", "/api/login", "/api/session", "/api/client-log", "/static/login.html"}
+    if path in open_paths or _authed(request):
+        response = await call_next(request)
+        _apply_cache_headers(request, response)
+        _apply_security_headers(response)
+        return response
+    response = JSONResponse({"detail": "需要访问密码"}, status_code=401)
+    _apply_security_headers(response)
+    return response
+
+
+@app.on_event("startup")
+def _startup() -> None:
+    applog.setup()
+    applog.app("startup", data_dir=str(DATA_DIR), log_dir=str(applog.LOG_DIR), jsonl=str(applog.JSONL_PATH), text=str(applog.TEXT_PATH))
+    syncer.start_scheduler()
+    db.start_search_index()
+
+
+@app.on_event("shutdown")
+def _shutdown() -> None:
+    applog.app("shutdown")
+
+
+class ConfigIn(BaseModel):
+    app_key: str = ""
+    app_secret: str = ""
+    redirect_uri: str = "oob"
+    password: str = ""
+
+
+class SetupIn(BaseModel):
+    password: str = ""
+    app_key: str = ""
+    app_secret: str = ""
+    redirect_uri: str = "oob"
+
+
+class PasswordIn(BaseModel):
+    password: str = ""
+
+
+class TokenIn(BaseModel):
+    access_token: str = ""
+    refresh_token: str = ""
+    raw: str = ""
+
+
+class CodeIn(BaseModel):
+    code: str = ""
+    raw: str = ""
+    redirect_uri: str = ""
+    mode: str = "directory"
+
+
+class ScanIn(BaseModel):
+    root: str = "/"
+    resume: bool = False
+
+
+class DeleteIn(BaseModel):
+    paths: list[str] = Field(default_factory=list)
+    confirm: str = ""
+
+
+class SettingsIn(BaseModel):
+    page_size: int | None = None
+    preview_enabled: bool | None = None
+    list_preview_enabled: bool | None = None
+    click_preview_enabled: bool | None = None
+    list_mode: str | None = None
+    browse_mode: str | None = None
+    sync_enabled: bool | None = None
+    sync_interval_min: int | None = None
+    site_password: str | None = None
+
+
+class LoginIn(BaseModel):
+    password: str = ""
+
+
+class ThumbIn(BaseModel):
+    fs_ids: list[int] = Field(default_factory=list)
+
+
+class ThumbBatchIn(BaseModel):
+    fs_ids: list[int] = Field(default_factory=list)
+    size: str = "url1"
+
+
+class PathsIn(BaseModel):
+    paths: list[str] = Field(default_factory=list)
+    dest: str = ""
+    newname: str = ""
+    prefix: str = ""
+    suffix: str = ""
+
+
+class FavoriteIn(BaseModel):
+    path: str
+    name: str = ""
+    isdir: bool = True
+
+
+class RecentIn(BaseModel):
+    path: str
+    name: str = ""
+    isdir: bool = True
+
+
+class RecycleIn(BaseModel):
+    fs_ids: list[int] = Field(default_factory=list)
+
+
+class ClientLogIn(BaseModel):
+    events: list[dict[str, Any]] = Field(default_factory=list)
+
+
+def _session_secret() -> str:
+    with _session_lock:
+        cfg = config.load()
+        secret = cfg.get("session_secret")
+        if not secret:
+            secret = secrets.token_hex(16)
+            config.update(session_secret=secret)
+        return secret
+
+
+def _hash_password(password: str) -> str:
+    salt = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), 200_000).hex()
+    return f"pbkdf2$200000${salt}${digest}"
+
+
+def _verify_password(password: str, stored: str) -> bool:
+    if not stored:
+        return False
+    if stored.startswith("pbkdf2$"):
+        try:
+            _, rounds, salt, digest = stored.split("$", 3)
+            check = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), int(rounds)).hex()
+        except (TypeError, ValueError):
+            return False
+        return hmac.compare_digest(check, digest)
+    return hmac.compare_digest(password, stored)
+
+
+def _session_sig(secret: str, password: str, exp: int) -> str:
+    return hmac.new(secret.encode(), f"ok:{exp}:{password}".encode(), hashlib.sha256).hexdigest()
+
+
+def _sign_session(exp: int | None = None) -> str:
+    password = config.load().get("site_password") or ""
+    deadline = int(time.time()) + _SESSION_TTL if exp is None else int(exp)
+    return f"{deadline}.{_session_sig(_session_secret(), password, deadline)}"
+
+
+def _cookie_secure(request: Request) -> bool:
+    return request.url.scheme == "https"
+
+
+def _set_session_cookie(response: JSONResponse, request: Request) -> None:
+    response.set_cookie(
+        "pan_session",
+        _sign_session(),
+        httponly=True,
+        samesite="lax",
+        secure=_cookie_secure(request),
+        max_age=_SESSION_TTL,
+    )
+
+
+def _client_ip(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+def _prune_login_fails(now: float) -> None:
+    expired = []
+    for key, fails in _login_fails.items():
+        while fails and now - fails[0] > _LOGIN_WINDOW:
+            fails.popleft()
+        if not fails:
+            expired.append(key)
+    for key in expired:
+        _login_fails.pop(key, None)
+    if len(_login_fails) > _LOGIN_MAX_IPS:
+        overflow = len(_login_fails) - _LOGIN_MAX_IPS
+        oldest = sorted(_login_fails.items(), key=lambda item: item[1][-1])[:overflow]
+        for key, _ in oldest:
+            _login_fails.pop(key, None)
+
+
+def _login_blocked(ip: str) -> bool:
+    now = time.time()
+    with _login_lock:
+        fails = _login_fails.get(ip)
+        if not fails:
+            return False
+        while fails and now - fails[0] > _LOGIN_WINDOW:
+            fails.popleft()
+        if not fails:
+            _login_fails.pop(ip, None)
+            return False
+        return len(fails) >= _LOGIN_MAX_FAILS
+
+
+def _record_login_fail(ip: str) -> None:
+    now = time.time()
+    with _login_lock:
+        _login_fails[ip].append(now)
+        if len(_login_fails) > _LOGIN_MAX_IPS:
+            _prune_login_fails(now)
+
+
+def _clear_login_fail(ip: str) -> None:
+    with _login_lock:
+        _login_fails.pop(ip, None)
+
+
+def _authed(request: Request) -> bool:
+    try:
+        cfg = config.load()
+    except config.ConfigError:
+        return False
+    password = cfg.get("site_password") or ""
+    if not password or not config.auth_config_ready(cfg):
+        return False
+    cookie = request.cookies.get("pan_session") or ""
+    if "." not in cookie:
+        return False
+    exp_str, sig = cookie.split(".", 1)
+    try:
+        exp = int(exp_str)
+    except ValueError:
+        return False
+    if exp < int(time.time()):
+        return False
+    expected = _session_sig(_session_secret(), password, exp)
+    if len(sig) != len(expected):
+        return False
+    return hmac.compare_digest(sig, expected)
+
+
+def _extract_token(raw: str) -> dict[str, str]:
+    text = (raw or "").strip()
+    if not text:
+        return {}
+    if "access_token=" in text:
+        fragment = text.split("#", 1)[-1]
+        if "access_token=" not in fragment:
+            parsed = urlparse(text)
+            fragment = parsed.fragment or parsed.query
+        qs = parse_qs(fragment)
+        token = (qs.get("access_token") or [""])[0]
+        expires = (qs.get("expires_in") or ["2592000"])[0]
+        return {"access_token": token, "expires_in": expires}
+    if text.startswith("http"):
+        parsed = urlparse(text)
+        qs = parse_qs(parsed.query)
+        if qs.get("code"):
+            return {"code": qs["code"][0]}
+    return {"access_token": text}
+
+
+def _extract_code(raw: str) -> str:
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    if text.startswith("http") or "code=" in text:
+        parsed = urlparse(text if "://" in text else "http://local/?" + text)
+        qs = parse_qs(parsed.query)
+        if qs.get("code"):
+            return qs["code"][0]
+    return text
+
+
+def _save_token_payload(data: dict[str, Any], mode: str) -> dict[str, Any]:
+    token = data.get("access_token")
+    if not token:
+        raise HTTPException(400, data.get("error_description") or data.get("errmsg") or "未拿到 access_token")
+    expires_in = int(data.get("expires_in") or 2592000)
+    config.update(
+        access_token=token,
+        refresh_token=data.get("refresh_token") or "",
+        expires_at=int(time.time()) + expires_in,
+        scope=data.get("scope") or "",
+        authorized_paths=data.get("authorized_paths") or [],
+        auth_mode=mode,
+        demo=False,
+    )
+    try:
+        user = baidu.uinfo()
+        config.update(user=user)
+    except baidu.BaiduError:
+        user = {}
+    try:
+        db.kv_set("quota", baidu.quota())
+    except baidu.BaiduError:
+        pass
+    library.log_op("auth", "authorized", "", f"mode={mode}")
+    return {"ok": True, "user": user, "auth": config.public_view()}
+
+
+@app.get("/api/status")
+def api_status() -> dict[str, Any]:
+    cfg = config.public_view()
+    quota = db.kv_get("quota", {}) or {}
+    if cfg["authorized"] and not cfg["demo"] and not quota:
+        try:
+            quota = baidu.quota()
+            db.kv_set("quota", quota)
+        except baidu.BaiduError:
+            quota = {}
+    return {
+        "auth": cfg,
+        "quota": quota,
+        "scan": scanner.status(),
+        "overview": analyzer.overview() if (db.kv_get("scan.status") or {}).get("state") == "done" else None,
+    }
+
+
+def _require_password_value(password: str) -> str:
+    password = (password or "").strip()
+    if len(password) < 8:
+        raise HTTPException(400, "访问密码至少 8 位")
+    return password
+
+
+@app.post("/api/setup")
+def api_setup(body: SetupIn, request: Request) -> JSONResponse:
+    try:
+        current = config.load()
+    except config.ConfigError as exc:
+        raise HTTPException(503, "配置读取失败，系统已锁定") from exc
+    if config.password_ready(current) and config.auth_config_ready(current):
+        raise HTTPException(400, "访问密码和授权配置已设置")
+    password = _require_password_value(body.password)
+    app_key = body.app_key.strip()
+    app_secret = body.app_secret.strip()
+    if not app_key or not app_secret:
+        raise HTTPException(400, "访问密码和 AppKey、SecretKey 必须一起设置")
+    config.update(
+        site_password=_hash_password(password),
+        app_key=app_key,
+        app_secret=app_secret,
+        redirect_uri=(body.redirect_uri or "oob").strip() or "oob",
+    )
+    library.log_op("auth", "setup", "", "完成初始设置")
+    resp = JSONResponse({"ok": True, "auth": config.public_view()})
+    _set_session_cookie(resp, request)
+    return resp
+
+
+@app.post("/api/config")
+def api_config(body: ConfigIn) -> dict[str, Any]:
+    current = config.load()
+    if not config.password_ready(current):
+        raise HTTPException(400, "请先同时设置访问密码和授权配置")
+    app_key = body.app_key.strip() or current.get("app_key") or ""
+    app_secret = body.app_secret.strip() or current.get("app_secret") or ""
+    if not app_key or not app_secret:
+        raise HTTPException(400, "AppKey 和 SecretKey 必须一起保存")
+    payload = {
+        "app_key": app_key,
+        "app_secret": app_secret,
+        "redirect_uri": (body.redirect_uri or "oob").strip() or "oob",
+    }
+    config.update(**payload)
+    library.log_op("auth", "config", "", "保存应用配置")
+    return {"ok": True, "auth": config.public_view()}
+
+
+@app.get("/api/auth/links")
+def api_links() -> dict[str, Any]:
+    cfg = config.load()
+    if not cfg.get("app_key"):
+        raise HTTPException(400, "请先填写 AppKey")
+    return baidu.authorize_links(cfg["app_key"], cfg.get("redirect_uri") or "oob")
+
+
+@app.post("/api/auth/token")
+def api_token(body: TokenIn) -> dict[str, Any]:
+    parsed = _extract_token(body.raw or body.access_token)
+    token = parsed.get("access_token") or body.access_token.strip()
+    if not token:
+        raise HTTPException(400, "请粘贴 Access Token 或授权成功后的完整回调地址")
+    expires_in = int(parsed.get("expires_in") or 2592000)
+    config.update(
+        access_token=token,
+        refresh_token=body.refresh_token.strip(),
+        expires_at=int(time.time()) + expires_in,
+        auth_mode="token",
+        demo=False,
+    )
+    try:
+        user = baidu.uinfo()
+        config.update(user=user)
+        db.kv_set("quota", baidu.quota())
+    except baidu.BaiduError as exc:
+        config.clear_auth()
+        library.log_op("auth", "token_fail", "", str(exc))
+        raise HTTPException(400, f"Token 无效或权限不足: {exc}") from exc
+    library.log_op("auth", "token", "", "保存 Access Token")
+    return {"ok": True, "user": user, "auth": config.public_view()}
+
+
+@app.post("/api/auth/device/start")
+def api_device_start() -> dict[str, Any]:
+    cfg = config.load()
+    if not cfg.get("app_key") or not cfg.get("app_secret"):
+        raise HTTPException(400, "设备码登录需要 AppKey 和 SecretKey")
+    data = baidu.device_code(cfg["app_key"])
+    if not data.get("device_code"):
+        library.log_op("auth", "device_fail", "", data.get("error_description") or "获取设备码失败")
+        raise HTTPException(400, data.get("error_description") or "获取设备码失败")
+    library.log_op("auth", "device_start", "", f"user_code={data.get('user_code') or ''}")
+    db.kv_set(
+        "auth.device",
+        {
+            "device_code": data["device_code"],
+            "interval": int(data.get("interval") or 5),
+            "expires_at": int(time.time()) + int(data.get("expires_in") or 300),
+        },
+    )
+    return {
+        "user_code": data.get("user_code"),
+        "verification_url": data.get("verification_url"),
+        "qrcode_url": data.get("qrcode_url"),
+        "expires_in": data.get("expires_in"),
+        "interval": data.get("interval") or 5,
+    }
+
+
+@app.post("/api/auth/device/poll")
+def api_device_poll() -> dict[str, Any]:
+    cfg = config.load()
+    device = db.kv_get("auth.device") or {}
+    if not device.get("device_code"):
+        raise HTTPException(400, "请先发起设备码登录")
+    if int(device.get("expires_at") or 0) < time.time():
+        raise HTTPException(400, "设备码已过期，请重新获取")
+    data = baidu.device_token(cfg.get("app_key") or "", cfg.get("app_secret") or "", device["device_code"])
+    if data.get("access_token"):
+        db.kv_set("auth.device", {})
+        library.log_op("auth", "device_ok", "", "设备码授权成功")
+        return _save_token_payload(data, "device")
+    err = data.get("error") or ""
+    if err in {"authorization_pending", "slow_down"}:
+        return {"ok": False, "pending": True, "error": err}
+    raise HTTPException(400, data.get("error_description") or err or "授权尚未完成")
+
+
+@app.post("/api/auth/code")
+def api_code(body: CodeIn) -> dict[str, Any]:
+    cfg = config.load()
+    if not cfg.get("app_key") or not cfg.get("app_secret"):
+        raise HTTPException(400, "授权码换 Token 需要 AppKey 和 SecretKey")
+    code = body.code.strip() or _extract_code(body.raw)
+    if not code:
+        raise HTTPException(400, "请填写授权码或回调地址")
+    redirect_uri = (body.redirect_uri or cfg.get("redirect_uri") or "oob").strip()
+    if body.mode == "classic":
+        data = baidu.code_to_token_classic(cfg["app_key"], cfg["app_secret"], code, redirect_uri)
+    else:
+        data = baidu.code_to_token_dir(cfg["app_key"], cfg["app_secret"], code, redirect_uri)
+        if not data.get("access_token"):
+            data = baidu.code_to_token_classic(cfg["app_key"], cfg["app_secret"], code, redirect_uri)
+    library.log_op("auth", "code", "", f"mode={body.mode or 'directory'}")
+    return _save_token_payload(data, body.mode or "directory")
+
+
+@app.post("/api/auth/logout")
+def api_logout() -> dict[str, Any]:
+    config.clear_auth()
+    library.log_op("auth", "logout", "", "退出网盘授权")
+    return {"ok": True}
+
+
+@app.post("/api/demo")
+def api_demo() -> dict[str, Any]:
+    from .demo import load_demo_index
+
+    config.update(demo=True, auth_mode="demo", user={"baidu_name": "演示账号", "netdisk_name": "demo"})
+    load_demo_index()
+    db.rebuild_dir_stats()
+    analyzer.rebuild_analysis_cache()
+    # 演示配额按样例文件合计，避免和真实网盘占用混淆
+    indexed = db.connect().execute("SELECT COALESCE(SUM(size),0) AS s FROM files WHERE isdir=0").fetchone()["s"]
+    db.kv_set(
+        "quota",
+        {
+            "total": 18 * 1024**4,
+            "used": int(indexed),
+            "free": 18 * 1024**4 - int(indexed),
+            "expire": False,
+            "demo": True,
+        },
+    )
+    library.log_op("auth", "demo", "", "加载演示数据")
+    return {"ok": True, "overview": analyzer.overview()}
+
+
+@app.post("/api/scan/start")
+def api_scan_start(body: ScanIn) -> dict[str, Any]:
+    cfg = config.load()
+    if not cfg.get("demo") and not cfg.get("access_token"):
+        raise HTTPException(400, "请先完成授权")
+    library.log_op("scan", "start", body.root or "/", f"resume={body.resume}")
+    return scanner.start(root=body.root or "/", resume=body.resume)
+
+
+@app.post("/api/scan/pause")
+def api_scan_pause() -> dict[str, Any]:
+    library.log_op("scan", "pause")
+    return scanner.pause()
+
+
+@app.post("/api/scan/resume")
+def api_scan_resume() -> dict[str, Any]:
+    library.log_op("scan", "resume")
+    return scanner.resume_scan()
+
+
+@app.post("/api/scan/stop")
+def api_scan_stop() -> dict[str, Any]:
+    library.log_op("scan", "stop")
+    return scanner.stop()
+
+
+@app.get("/api/scan/status")
+def api_scan_status() -> dict[str, Any]:
+    return scanner.status()
+
+
+@app.get("/api/overview")
+def api_overview() -> dict[str, Any]:
+    return analyzer.overview()
+
+
+@app.get("/api/tree")
+def api_tree(path: str = "/", limit: int = 400) -> dict[str, Any]:
+    data = analyzer.children(path or "/", file_limit=max(1, min(limit, 2000)))
+    return {"path": path or "/", **data}
+
+
+@app.get("/api/treemap")
+def api_treemap(path: str = "/", depth: int = 2) -> dict[str, Any]:
+    return analyzer.treemap(path or "/", depth=depth)
+
+
+@app.get("/api/types")
+def api_types() -> dict[str, Any]:
+    return analyzer.types_payload()
+
+
+@app.get("/api/categories")
+def api_categories() -> dict[str, Any]:
+    return {"items": analyzer.types_payload()["categories"]}
+
+
+@app.get("/api/extensions")
+def api_extensions() -> dict[str, Any]:
+    return {"items": analyzer.types_payload()["extensions"]}
+
+
+@app.get("/api/sizes")
+def api_sizes() -> dict[str, Any]:
+    return {"items": analyzer.types_payload()["sizes"]}
+
+
+@app.get("/api/ages")
+def api_ages() -> dict[str, Any]:
+    return {"items": analyzer.types_payload()["ages"]}
+
+
+@app.get("/api/large")
+def api_large(min_gb: float = 1, limit: int = 200, offset: int = 0) -> dict[str, Any]:
+    return analyzer.large_files(int(min_gb * 1024**3), limit=limit, offset=offset)
+
+
+@app.get("/api/duplicates")
+def api_duplicates() -> dict[str, Any]:
+    return analyzer.duplicates()
+
+
+@app.get("/api/suggestions")
+def api_suggestions() -> dict[str, Any]:
+    return analyzer.suggestions()
+
+
+@app.get("/api/search")
+def api_search(q: str = Query(default="")) -> dict[str, Any]:
+    return {"items": analyzer.search(q)}
+
+
+@app.post("/api/delete")
+def api_delete(body: DeleteIn) -> dict[str, Any]:
+    if body.confirm != "DELETE":
+        raise HTTPException(400, "请在确认框输入 DELETE")
+    paths = [p for p in body.paths if p and p != "/"]
+    if not paths:
+        raise HTTPException(400, "未选择文件")
+    cfg = config.load()
+    remote = None
+    if not cfg.get("demo"):
+        try:
+            remote = baidu.delete_paths(paths)
+        except baidu.BaiduError as exc:
+            raise HTTPException(400, f"网盘删除失败: {exc}") from exc
+    removed = db.delete_paths(paths)
+    analyzer.rebuild_analysis_cache()
+    for path in paths:
+        library.log_op("file", "delete", path)
+    try:
+        if not cfg.get("demo"):
+            db.kv_set("quota", baidu.quota())
+    except baidu.BaiduError:
+        pass
+    return {"ok": True, "removed": removed, "remote": remote}
+
+
+@app.get("/api/export.csv")
+def api_export(kind: str = "files") -> StreamingResponse:
+    if kind not in _EXPORT_KINDS:
+        raise HTTPException(400, "导出类型无效")
+    filename = f"baidu-pan-{kind}.csv"
+    library.log_op("file", "export", "", f"kind={kind}")
+    return StreamingResponse(
+        analyzer.export_csv_rows(kind),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/session")
+def api_session(request: Request) -> dict[str, Any]:
+    mode = _access_mode()
+    return {
+        "ok": _authed(request),
+        "password_required": mode != "setup",
+        "setup_required": mode == "setup",
+        "locked": mode == "locked",
+    }
+
+
+@app.post("/api/login")
+def api_login(body: LoginIn, request: Request) -> JSONResponse:
+    ip = _client_ip(request)
+    if _login_blocked(ip):
+        library.log_op("auth", "login_blocked", "", f"ip={ip}")
+        raise HTTPException(429, "尝试次数过多，请稍后再试")
+    if not _login_sem.acquire(timeout=3):
+        library.log_op("auth", "login_busy", "", f"ip={ip}")
+        raise HTTPException(429, "当前登录请求过多，请稍后再试")
+    try:
+        if _login_blocked(ip):
+            library.log_op("auth", "login_blocked", "", f"ip={ip}")
+            raise HTTPException(429, "尝试次数过多，请稍后再试")
+        try:
+            cfg = config.load()
+        except config.ConfigError as exc:
+            raise HTTPException(503, "配置读取失败，系统已锁定") from exc
+        stored = cfg.get("site_password") or ""
+        if not stored or not config.auth_config_ready(cfg):
+            raise HTTPException(400, "请先同时设置访问密码和授权配置")
+        if not _verify_password(body.password, stored):
+            _record_login_fail(ip)
+            library.log_op("auth", "login_fail", "", f"ip={ip}")
+            time.sleep(0.3)
+            raise HTTPException(401, "访问密码不正确")
+        if not stored.startswith("pbkdf2$"):
+            config.update(site_password=_hash_password(body.password))
+        _clear_login_fail(ip)
+        library.log_op("auth", "login_ok", "", f"ip={ip}")
+        resp = JSONResponse({"ok": True})
+        _set_session_cookie(resp, request)
+        return resp
+    finally:
+        _login_sem.release()
+
+
+@app.post("/api/password")
+def api_password(body: PasswordIn, request: Request) -> JSONResponse:
+    password = _require_password_value(body.password)
+    config.update(site_password=_hash_password(password))
+    library.log_op("auth", "password", "", "修改访问密码")
+    resp = JSONResponse({"ok": True})
+    _set_session_cookie(resp, request)
+    return resp
+
+
+@app.post("/api/password/clear")
+def api_password_clear() -> JSONResponse:
+    config.clear_password_and_auth()
+    library.log_op("auth", "password_clear", "", "清除访问密码和授权")
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie("pan_session")
+    return resp
+
+
+@app.post("/api/settings")
+def api_settings(body: SettingsIn, request: Request) -> JSONResponse:
+    payload = {k: v for k, v in body.model_dump().items() if v is not None}
+    if "preview_enabled" in payload and "list_preview_enabled" not in payload:
+        payload["list_preview_enabled"] = bool(payload["preview_enabled"])
+    if "list_preview_enabled" in payload:
+        payload["preview_enabled"] = bool(payload["list_preview_enabled"])
+    if "page_size" in payload:
+        payload["page_size"] = max(20, min(int(payload["page_size"]), 500))
+    if "sync_interval_min" in payload:
+        payload["sync_interval_min"] = max(5, min(int(payload["sync_interval_min"]), 24 * 60))
+    if payload.get("list_mode") not in {None, "list", "thumb", "large"}:
+        raise HTTPException(400, "显示模式无效")
+    if payload.get("browse_mode") not in {None, "folder", "tree"}:
+        raise HTTPException(400, "浏览模式无效")
+    if "site_password" in payload:
+        raise HTTPException(400, "访问密码需要和授权配置一起管理，不能在普通设置里单独修改")
+    config.update(**payload)
+    library.log_op("settings", "update", "", ",".join(f"{k}={v}" for k, v in payload.items()))
+    resp = JSONResponse({"ok": True, "settings": config.public_view()})
+    if "site_password" in payload and payload["site_password"]:
+        _set_session_cookie(resp, request)
+    return resp
+
+
+@app.get("/api/browse")
+def api_browse(
+    path: str = "/",
+    offset: int = 0,
+    limit: int = 100,
+    sort: str = "name",
+    order: str = "asc",
+    focus: str = "",
+) -> dict[str, Any]:
+    data = browse.list_dir(
+        path or "/",
+        offset=max(0, offset),
+        limit=max(1, min(limit, 500)),
+        sort=sort,
+        order=order,
+        focus=focus or "",
+    )
+    library.log_op(
+        "browse",
+        "open",
+        path or "/",
+        f"offset={offset} limit={limit} sort={sort} order={order} total={data.get('total')}",
+    )
+    return data
+
+
+@app.get("/api/item")
+def api_item(path: str = "/") -> dict[str, Any]:
+    item = browse.get_item(path or "/")
+    if not item:
+        raise HTTPException(404, "未找到该路径")
+    return item
+
+
+@app.get("/api/browse/dirs")
+def api_browse_dirs(path: str = "/") -> dict[str, Any]:
+    return {"path": path or "/", "items": browse.child_dirs(path or "/")}
+
+
+@app.get("/api/search/advanced")
+def api_search_advanced(
+    q: str = "",
+    mode: str = "fuzzy",
+    path: str = "/",
+    category: int | None = None,
+    ext: str = "",
+    min_size: int | None = None,
+    max_size: int | None = None,
+    mtime_from: int | None = None,
+    mtime_to: int | None = None,
+    isdir: int | None = None,
+    sort: str = "mtime",
+    order: str = "desc",
+    offset: int = 0,
+    limit: int = 100,
+) -> dict[str, Any]:
+    try:
+        data = browse.search_local(
+            q=q,
+            mode=mode,
+            path=path,
+            category=category,
+            ext=ext,
+            min_size=min_size,
+            max_size=max_size,
+            mtime_from=mtime_from,
+            mtime_to=mtime_to,
+            isdir=isdir,
+            sort=sort,
+            order=order,
+            offset=offset,
+            limit=max(1, min(limit, 500)),
+        )
+    except ValueError as exc:
+        library.log_op("search", "fail", path or "/", str(exc))
+        raise HTTPException(400, str(exc)) from exc
+    library.log_op(
+        "search",
+        "query",
+        path or "/",
+        f"q={q} mode={mode} ext={ext} total={data.get('total')}",
+    )
+    return data
+
+
+@app.post("/api/preview/thumbs")
+def api_thumbs(body: ThumbIn) -> dict[str, Any]:
+    try:
+        return {"items": preview.thumbs_for(body.fs_ids[:500])}
+    except baidu.BaiduError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/preview/thumb-batch")
+def api_thumb_batch(body: ThumbBatchIn) -> StreamingResponse:
+    size = body.size if body.size in {"icon", "url1", "url2", "url3", "url4", "preview"} else "url1"
+    return StreamingResponse(
+        preview.stream_thumbs(body.fs_ids[:500], size),
+        media_type="application/octet-stream",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+def _stream_remote(remote, media_type: str, headers: dict[str, str] | None = None, status_code: int = 200):
+    def chunks():
+        try:
+            yield from remote.iter_content(64 * 1024)
+        finally:
+            baidu.release_response(remote)
+
+    return StreamingResponse(chunks(), status_code=status_code, media_type=media_type, headers=headers or {})
+
+
+@app.get("/api/preview/thumb")
+def api_thumb(fs_id: int, size: str = "icon", priority: int = 0):
+    try:
+        if size not in {"icon", "url1", "url2", "url3", "url4", "preview"}:
+            size = "icon"
+        meta = preview.get_meta(fs_id, dlink=False, thumb=True)
+        url = preview.pick_thumb(meta, size)
+        if size == "preview":
+            url = preview.enlarge_thumb_url(url)
+        if not url:
+            raise HTTPException(404, "没有缩略图")
+        remote = baidu.fetch_url(url, priority=bool(priority))
+        return _stream_remote(
+            remote,
+            remote.headers.get("Content-Type") or "image/jpeg",
+            {"Cache-Control": "private, max-age=3600"},
+        )
+    except baidu.BaiduError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+def _ranged_bytes(data: bytes, request: Request, media_type: str) -> Response:
+    total = len(data)
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "private, max-age=600",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Length": str(total),
+    }
+    range_header = request.headers.get("range") or ""
+    if range_header.startswith("bytes=") and total:
+        spec = range_header.split("=", 1)[1]
+        left, _, right = spec.partition("-")
+        try:
+            start = int(left) if left else 0
+            end = int(right) if right else total - 1
+        except ValueError:
+            start, end = 0, total - 1
+        start = max(0, min(start, total - 1))
+        end = max(start, min(end, total - 1))
+        chunk = data[start : end + 1]
+        headers["Content-Range"] = f"bytes {start}-{end}/{total}"
+        headers["Content-Length"] = str(len(chunk))
+        return Response(chunk, status_code=206, media_type=media_type, headers=headers)
+    return Response(data, media_type=media_type, headers=headers)
+
+
+@app.get("/api/preview/livp-motion")
+def api_livp_motion(fs_id: int, request: Request):
+    try:
+        data = preview.livp_motion(fs_id)
+    except baidu.BaiduError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    library.log_op("file", "preview_live", "", f"fs_id={fs_id}")
+    return _ranged_bytes(data, request, "video/quicktime")
+
+
+def _stream_remote_file(fs_id: int, request: Request, download: bool):
+    if config.load().get("demo"):
+        raise HTTPException(400, "演示数据没有可下载的真实文件")
+    meta = preview.get_meta(fs_id, dlink=True, thumb=False)
+    dlink = meta.get("dlink")
+    if not dlink:
+        raise HTTPException(400, "无法获取文件地址")
+    remote = baidu.open_dlink(dlink, request.headers.get("range"))
+    headers = {"X-Content-Type-Options": "nosniff"}
+    for key in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"):
+        if remote.headers.get(key):
+            headers[key] = remote.headers[key]
+    filename = meta.get("filename") or meta.get("server_filename") or "file"
+    raw_ct = (remote.headers.get("Content-Type") or "application/octet-stream").split(";", 1)[0].strip().lower()
+    lower_name = filename.lower()
+    ext = ("." + lower_name.rsplit(".", 1)[-1]) if "." in lower_name else ""
+    media_type = remote.headers.get("Content-Type") or "application/octet-stream"
+    disposition = "attachment" if download else "inline"
+    if not download:
+        if raw_ct in _UNSAFE_INLINE_TYPES or ext in _UNSAFE_INLINE_EXTS:
+            disposition = "attachment"
+            media_type = "application/octet-stream"
+            headers["Content-Type"] = media_type
+        elif ext in _PLAIN_TEXT_PREVIEW_EXTS:
+            media_type = "text/plain; charset=utf-8"
+            headers["Content-Type"] = media_type
+    headers["Content-Disposition"] = f"{disposition}; filename=\"download\"; filename*=UTF-8''{quote(filename)}"
+    return _stream_remote(
+        remote,
+        media_type,
+        headers,
+        remote.status_code,
+    )
+
+
+@app.get("/api/download")
+def api_download(fs_id: int, request: Request):
+    try:
+        library.log_op("file", "download", "", f"fs_id={fs_id}")
+        return _stream_remote_file(fs_id, request, download=True)
+    except baidu.BaiduError as exc:
+        library.log_op("file", "download_fail", "", f"fs_id={fs_id} error={exc}")
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.get("/api/preview/file")
+def api_preview_file(fs_id: int, request: Request):
+    try:
+        library.log_op("file", "preview", "", f"fs_id={fs_id}")
+        return _stream_remote_file(fs_id, request, download=False)
+    except baidu.BaiduError as exc:
+        library.log_op("file", "preview_fail", "", f"fs_id={fs_id} error={exc}")
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.get("/api/sync/status")
+def api_sync_status() -> dict[str, Any]:
+    return syncer.status()
+
+
+@app.post("/api/sync/now")
+def api_sync_now() -> dict[str, Any]:
+    cfg = config.load()
+    if cfg.get("demo") or not cfg.get("access_token"):
+        raise HTTPException(400, "请先完成真实授权并完成首次扫描")
+    library.log_op("sync", "manual", "/", "手动触发增量更新")
+    return syncer.run_once()
+
+
+def _require_remote() -> None:
+    cfg = config.load()
+    if cfg.get("demo") or not cfg.get("access_token"):
+        raise HTTPException(400, "请先完成真实授权")
+
+
+def _refresh_parent(path: str) -> None:
+    parent = db.parent_of(path) or "/"
+    try:
+        start = 0
+        while True:
+            data = baidu.list_dir(parent, start=start, limit=1000)
+            items = data.get("list") or []
+            from .normalize import normalize_item
+            entries = [normalize_item(x) for x in items]
+            db.upsert_entries([x for x in entries if x])
+            if len(items) < 1000:
+                break
+            start += len(items)
+        db.rebuild_dir_stats()
+        analyzer.rebuild_analysis_cache()
+    except baidu.BaiduError:
+        pass
+
+
+@app.get("/api/favorites")
+def api_favorites() -> dict[str, Any]:
+    return {"items": library.list_favorites()}
+
+
+@app.post("/api/favorites/toggle")
+def api_favorite_toggle(body: FavoriteIn) -> dict[str, Any]:
+    name = body.name or db.name_of(body.path)
+    return library.toggle_favorite(body.path, name, body.isdir)
+
+
+@app.get("/api/recents")
+def api_recents() -> dict[str, Any]:
+    return {"items": library.list_recents()}
+
+
+@app.post("/api/recents")
+def api_recent_touch(body: RecentIn) -> dict[str, Any]:
+    library.touch_recent(body.path, body.name or db.name_of(body.path), body.isdir)
+    return {"ok": True}
+
+
+@app.post("/api/files/move")
+def api_files_move(body: PathsIn) -> dict[str, Any]:
+    _require_remote()
+    dest = body.dest or "/"
+    paths = [p for p in body.paths if p and p != "/"]
+    if not paths:
+        raise HTTPException(400, "未选择文件")
+    filelist = [{"path": p, "dest": dest, "newname": db.name_of(p)} for p in paths]
+    try:
+        remote = baidu.filemanager("move", filelist)
+    except baidu.BaiduError as exc:
+        raise HTTPException(400, f"移动失败: {exc}") from exc
+    for path in paths:
+        new_path = dest.rstrip("/") + "/" + db.name_of(path) if dest != "/" else "/" + db.name_of(path)
+        db.rewrite_path(path, new_path)
+        library.log_op("file", "move", path, f"-> {new_path}")
+    return {"ok": True, "remote": remote}
+
+
+@app.post("/api/files/rename")
+def api_files_rename(body: PathsIn) -> dict[str, Any]:
+    _require_remote()
+    paths = [p for p in body.paths if p and p != "/"]
+    if not paths:
+        raise HTTPException(400, "未选择文件")
+    filelist = []
+    mapping = []
+    for path in paths:
+        old = db.name_of(path)
+        if body.newname and len(paths) == 1:
+            newname = body.newname
+        else:
+            newname = f"{body.prefix}{old}{body.suffix}"
+        if not newname or newname == old:
+            continue
+        filelist.append({"path": path, "newname": newname})
+        parent = db.parent_of(path)
+        new_path = f"{parent.rstrip('/')}/{newname}" if parent != "/" else f"/{newname}"
+        mapping.append((path, new_path, newname))
+    if not filelist:
+        raise HTTPException(400, "没有可重命名的项目")
+    try:
+        remote = baidu.filemanager("rename", filelist)
+    except baidu.BaiduError as exc:
+        raise HTTPException(400, f"重命名失败: {exc}") from exc
+    for old, new, _name in mapping:
+        db.rewrite_path(old, new)
+        library.log_op("file", "rename", old, f"-> {new}")
+    return {"ok": True, "remote": remote}
+
+
+@app.get("/api/photos")
+def api_photos(group: str = "date", offset: int = 0, limit: int = 100, path: str = "/", taken: int = 0) -> dict[str, Any]:
+    data = library.list_photos(group=group, offset=offset, limit=max(1, min(limit, 300)), path=path or "/")
+    if taken and not config.load().get("demo"):
+        ids = [int(x["fs_id"]) for x in data["items"] if x.get("fs_id")]
+        pairs = []
+        for i in range(0, len(ids), 100):
+            try:
+                for meta in baidu.filemetas(ids[i : i + 100], dlink=0, thumb=0):
+                    taken_at = int(meta.get("date_taken") or 0)
+                    if taken_at:
+                        pairs.append((int(meta["fs_id"]), taken_at))
+            except baidu.BaiduError:
+                break
+        library.save_photo_dates(pairs)
+        data = library.list_photos(group=group, offset=offset, limit=max(1, min(limit, 300)), path=path or "/")
+    return data
+
+
+@app.get("/api/recycle")
+def api_recycle(start: int = 0, limit: int = 100) -> dict[str, Any]:
+    _require_remote()
+    try:
+        data = baidu.recycle_list(start=start, limit=limit)
+    except baidu.BaiduError as exc:
+        raise HTTPException(400, f"读取回收站失败: {exc}") from exc
+    items = []
+    for raw in data.get("list") or []:
+        path = raw.get("path") or ""
+        items.append(
+            {
+                "fs_id": raw.get("fs_id"),
+                "path": path,
+                "name": db.name_of(path) if path else "",
+                "isdir": int(raw.get("isdir") or 0),
+                "size": int(raw.get("size") or 0),
+                "mtime": int(raw.get("mtime") or 0),
+            }
+        )
+    return {"items": items, "start": start, "limit": limit}
+
+
+@app.post("/api/recycle/restore")
+def api_recycle_restore(body: RecycleIn) -> dict[str, Any]:
+    _require_remote()
+    if not body.fs_ids:
+        raise HTTPException(400, "未选择回收站文件")
+    try:
+        remote = baidu.recycle_restore(body.fs_ids)
+    except baidu.BaiduError as exc:
+        raise HTTPException(400, f"恢复失败: {exc}") from exc
+    library.log_op("recycle", "restore", "", f"fs_ids={body.fs_ids}")
+    try:
+        syncer.run_once()
+    except Exception as exc:
+        applog.error("recycle.restore_sync_fail", exc)
+    return {"ok": True, "remote": remote}
+
+
+@app.post("/api/client-log")
+def api_client_log(body: ClientLogIn, request: Request) -> dict[str, Any]:
+    ip = _client_ip(request)
+    events = body.events[:50]
+    for item in events:
+        if not isinstance(item, dict):
+            continue
+        event = str(item.get("event") or "event")[:80]
+        payload = {k: v for k, v in item.items() if k != "event"}
+        applog.client(event, ip=ip, detail=payload)
+    return {"ok": True, "accepted": len(events)}
+
+
+@app.get("/api/logs")
+def api_logs(limit: int = 500, kind: str = "") -> dict[str, Any]:
+    return {"items": library.list_logs(limit=max(1, min(limit, 500)), kind=kind)}
+
+
+@app.get("/")
+def index(request: Request):
+    mode = _access_mode()
+    if mode == "locked":
+        return FileResponse(STATIC_DIR / "locked.html")
+    if mode == "setup":
+        return FileResponse(STATIC_DIR / "setup.html")
+    if not _authed(request):
+        return FileResponse(STATIC_DIR / "login.html")
+    return HTMLResponse(render_index_html())
+
+
+@app.get("/static/index.html")
+def static_index() -> HTMLResponse:
+    return HTMLResponse(render_index_html())
+
+
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+def run() -> None:
+    import uvicorn
+
+    applog.setup()
+    uvicorn.run(
+        "app.main:app",
+        host="0.0.0.0",
+        port=8765,
+        reload=False,
+        log_config={
+            "version": 1,
+            "disable_existing_loggers": False,
+            "formatters": {
+                "default": {"format": "%(asctime)s %(levelname)s %(name)s %(message)s"},
+                "access": {"format": "%(asctime)s %(levelname)s %(name)s %(message)s"},
+            },
+            "handlers": {
+                "default": {"class": "logging.StreamHandler", "formatter": "default"},
+                "access": {"class": "logging.StreamHandler", "formatter": "access"},
+            },
+            "loggers": {
+                "uvicorn": {"handlers": ["default"], "level": "INFO", "propagate": False},
+                "uvicorn.error": {"handlers": ["default"], "level": "INFO", "propagate": False},
+                "uvicorn.access": {"handlers": ["access"], "level": "INFO", "propagate": False},
+            },
+        },
+    )
+
+
+if __name__ == "__main__":
+    run()
