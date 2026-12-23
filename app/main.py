@@ -1055,6 +1055,32 @@ def api_thumb_batch(body: ThumbBatchIn) -> StreamingResponse:
     )
 
 
+class CleanupStreamingResponse(StreamingResponse):
+    """Starlette 在客户端断开时不会关闭同步流，必须在响应结束时主动释放远端连接。"""
+
+    def __init__(self, content, *, cleanup, **kwargs):
+        super().__init__(content, **kwargs)
+        self._cleanup = cleanup
+        self._cleaned = False
+        self._cleanup_lock = threading.Lock()
+
+    def _run_cleanup(self) -> None:
+        with self._cleanup_lock:
+            if self._cleaned:
+                return
+            self._cleaned = True
+        try:
+            self._cleanup()
+        except Exception:
+            pass
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._run_cleanup()
+
+
 def _stream_remote(remote, media_type: str, headers: dict[str, str] | None = None, status_code: int = 200):
     def chunks():
         try:
@@ -1062,7 +1088,13 @@ def _stream_remote(remote, media_type: str, headers: dict[str, str] | None = Non
         finally:
             baidu.release_response(remote)
 
-    return StreamingResponse(chunks(), status_code=status_code, media_type=media_type, headers=headers or {})
+    return CleanupStreamingResponse(
+        chunks(),
+        cleanup=lambda: baidu.release_response(remote),
+        status_code=status_code,
+        media_type=media_type,
+        headers=headers or {},
+    )
 
 
 @app.get("/api/preview/thumb")

@@ -58,6 +58,12 @@ RATE_RULES = {
 _thumb_list_sem = threading.BoundedSemaphore(100)
 _thumb_preview_sem = threading.BoundedSemaphore(4)
 _dlink_sem = threading.BoundedSemaphore(5)
+_STREAM_SEM_TIMEOUT = 20.0
+
+
+def _acquire_stream_sem(sem: threading.BoundedSemaphore, message: str) -> None:
+    if not sem.acquire(timeout=_STREAM_SEM_TIMEOUT):
+        raise BaiduError(message)
 
 
 class RateLimiter:
@@ -501,7 +507,7 @@ def open_dlink(dlink: str, range_header: str | None = None):
     if range_header:
         headers["Range"] = range_header
     timer = applog.Timer()
-    _dlink_sem.acquire()
+    _acquire_stream_sem(_dlink_sem, "当前预览或下载任务过多，请稍后重试")
     try:
         resp = _session().get(url, headers=headers, timeout=60, stream=True, allow_redirects=True)
     except Exception as exc:
@@ -536,7 +542,7 @@ def fetch_url(url: str, priority: bool = False):
     sem = _thumb_preview_sem if priority else _thumb_list_sem
     timer = applog.Timer()
     wait_started = time.perf_counter()
-    sem.acquire()
+    _acquire_stream_sem(sem, "当前缩略图请求过多，请稍后重试")
     wait_ms = round((time.perf_counter() - wait_started) * 1000, 2)
     try:
         resp = _session().get(url, headers=UA, timeout=40, stream=True, allow_redirects=True)
