@@ -197,6 +197,7 @@ class Syncer:
             if now - int(state.get("last_synced_at") or 0) < BROWSE_STALE_SEC:
                 return False
 
+        dropped = ""
         with self._browse_lock:
             if norm in self._browse_queued or norm in self._browse_inflight:
                 return True
@@ -206,6 +207,10 @@ class Syncer:
             self._browse_queue.append(norm)
             self._browse_queued.add(norm)
             self._browse_results.pop(norm, None)
+            qlen = len(self._browse_queue)
+        if dropped:
+            applog.app("sync.browse_silent_drop", dropped=dropped, queued=norm, level="warning")
+        applog.app("sync.browse_silent_enqueue", path=norm, queue_len=qlen)
         self._ensure_browse_worker()
         self._browse_wakeup.set()
         return True
@@ -228,6 +233,7 @@ class Syncer:
 
     def _run_silent_check(self, path: str) -> None:
         if self._running_job:
+            applog.app("sync.browse_silent_skip", path=path, reason="sync_job_running")
             return
         state = db.get_dir_sync_state(path)
         now = int(time.time())
@@ -247,43 +253,49 @@ class Syncer:
                 )
                 return
 
+        job_token = applog.job_id_var.set(f"silent-{now}")
         timer = applog.Timer()
         try:
-            res = self._reconcile_dir(path)
-        except baidu.BaiduError as exc:
-            applog.app("sync.browse_silent_skip", path=path, error=str(exc), level="warning")
-            self._store_browse_result(
-                path,
-                {
-                    "status": "error",
-                    "changed": 0,
-                    "removed": 0,
-                    "moved": 0,
-                    "dir_missing": False,
-                    "redirect_path": "",
-                    "error": str(exc),
-                    "checked_at": int(time.time()),
-                },
-            )
-            return
+            try:
+                res = self._reconcile_dir(path)
+            except baidu.BaiduError as exc:
+                applog.app("sync.browse_silent_skip", path=path, error=str(exc), level="warning")
+                self._store_browse_result(
+                    path,
+                    {
+                        "status": "error",
+                        "changed": 0,
+                        "removed": 0,
+                        "moved": 0,
+                        "dir_missing": False,
+                        "redirect_path": "",
+                        "error": str(exc),
+                        "checked_at": int(time.time()),
+                    },
+                )
+                return
 
-        changed = res.changed
-        removed = res.removed
-        moved = res.moved
-        affected = set(res.affected_parents)
-        redirect_path = ""
-        if res.dir_missing:
-            redirect_path, b_changed, b_removed, b_moved, b_affected = self._bubble_missing_dir(path)
-            changed += b_changed
-            removed += b_removed
-            moved += b_moved
-            affected |= b_affected
+            changed = res.changed
+            removed = res.removed
+            moved = res.moved
+            affected = set(res.affected_parents)
+            redirect_path = ""
+            if res.dir_missing:
+                redirect_path, b_changed, b_removed, b_moved, b_affected = self._bubble_missing_dir(path)
+                changed += b_changed
+                removed += b_removed
+                moved += b_moved
+                affected |= b_affected
 
-        if changed or removed or moved:
-            affected.add(path if not res.dir_missing else (db.parent_of(path) or "/"))
-            with self._db_lock:
-                db.refresh_dir_stats_ancestors(affected)
-                db.invalidate_analysis_cache()
+            if changed or removed or moved or res.dir_missing:
+                affected.add(path if not res.dir_missing else (db.parent_of(path) or "/"))
+                with self._db_lock:
+                    db.refresh_dir_stats_ancestors(affected)
+                    db.invalidate_analysis_cache()
+                detail = f"静默校验：更新 {changed}，迁移 {moved}，清理 {removed}"
+                if res.dir_missing and redirect_path:
+                    detail += f"，跳转 {redirect_path}"
+                library.log_sys("sync", "done", path, detail, duration_ms=int(timer.ms()))
             applog.app(
                 "sync.browse_silent_done",
                 path=path,
@@ -291,20 +303,23 @@ class Syncer:
                 removed=removed,
                 moved=moved,
                 dir_missing=res.dir_missing,
+                redirect_path=redirect_path,
                 duration_ms=timer.ms(),
             )
-        self._store_browse_result(
-            path,
-            {
-                "status": "done",
-                "changed": changed,
-                "removed": removed,
-                "moved": moved,
-                "dir_missing": res.dir_missing,
-                "redirect_path": redirect_path,
-                "checked_at": int(time.time()),
-            },
-        )
+            self._store_browse_result(
+                path,
+                {
+                    "status": "done",
+                    "changed": changed,
+                    "removed": removed,
+                    "moved": moved,
+                    "dir_missing": res.dir_missing,
+                    "redirect_path": redirect_path,
+                    "checked_at": int(time.time()),
+                },
+            )
+        finally:
+            applog.job_id_var.reset(job_token)
 
     def sync_dir(self, path: str, recursive: bool = False) -> dict[str, Any]:
         """按需即时对账指定目录（可选递归），并增量刷新祖先 dir_stats。"""
@@ -496,13 +511,20 @@ class Syncer:
             pull_changed, parents = self._pull_recent()
             recycle_parents = self._pull_recycle()
             parents |= recycle_parents
-            rec_changed, removed, moved, synced_dirs = self._reconcile(parents, check_stop=check_stop)
+            rec_changed, removed, moved, synced_dirs, rec_meta = self._reconcile(parents, check_stop=check_stop)
             changed = pull_changed + rec_changed
             if changed or removed or moved:
                 with self._db_lock:
                     db.rebuild_dir_stats()
                     analyzer.rebuild_analysis_cache()
-            summary = f"更新 {changed}，迁移 {moved}，清理 {removed}（对账 {synced_dirs} 个目录）"
+            extras = [f"对账 {synced_dirs} 个目录"]
+            if recycle_parents:
+                extras.append(f"回收站命中 {len(recycle_parents)}")
+            if rec_meta["remaining_dirty"]:
+                extras.append(f"待续脏目录 {rec_meta['remaining_dirty']}")
+            if rec_meta["stop_reason"] != "completed":
+                extras.append(f"中止={rec_meta['stop_reason']}")
+            summary = f"更新 {changed}，迁移 {moved}，清理 {removed}（{'，'.join(extras)}）"
             library.log_sys("sync", "done", "/", summary, duration_ms=int(timer.ms()))
             db.kv_set(
                 "sync.status",
@@ -513,6 +535,8 @@ class Syncer:
                     "moved": moved,
                     "removed": removed,
                     "synced_dirs": synced_dirs,
+                    "remaining_dirty": rec_meta["remaining_dirty"],
+                    "stop_reason": rec_meta["stop_reason"],
                     "started_at": started,
                     "finished_at": int(time.time()),
                     "watermark": started,
@@ -525,6 +549,9 @@ class Syncer:
                 moved=moved,
                 removed=removed,
                 synced_dirs=synced_dirs,
+                recycle_hits=len(recycle_parents),
+                remaining_dirty=rec_meta["remaining_dirty"],
+                stop_reason=rec_meta["stop_reason"],
                 duration_ms=timer.ms(),
             )
         except Exception as exc:
@@ -671,6 +698,7 @@ class Syncer:
         except baidu.BaiduError as exc:
             if exc.errno not in baidu.RATE_ERRNOS:
                 db.kv_set("sync.recycle_disabled_until", now + RECYCLE_BACKOFF_SEC)
+                library.log_sys("sync", "skip", "/", f"回收站快路径暂不可用，退避 24h: {exc}")
             applog.app("sync.recycle_skip", error=str(exc), errno=exc.errno, level="warning")
             return set()
 
@@ -696,7 +724,8 @@ class Syncer:
             applog.app("sync.recycle_hits", count=len(parents))
         return parents
 
-    def _reconcile(self, parents: set[str], *, check_stop: bool = False) -> tuple[int, int, int, int]:
+    def _reconcile(self, parents: set[str], *, check_stop: bool = False) -> tuple[int, int, int, int, dict[str, Any]]:
+        rec_timer = applog.Timer()
         db.seed_dir_sync_state()
         if parents:
             db.mark_dirs_dirty(parents, priority=40)
@@ -707,15 +736,30 @@ class Syncer:
         total_removed = 0
         total_moved = 0
         synced_dirs = 0
+        stage_counts = {"dirty": 0, "shallow": 0, "stale": 0}
+        stop_reason = "completed"
         visited: set[str] = set()
 
         def stopped() -> bool:
             return check_stop and self._stop.is_set()
 
-        def run_batch(paths: list[str]) -> None:
+        def check_budget() -> bool:
+            nonlocal stop_reason
+            if stopped():
+                stop_reason = "stopped"
+                return False
+            if synced_dirs >= SWEEP_BUDGET_DIRS:
+                stop_reason = "budget_dirs"
+                return False
+            if time.monotonic() >= deadline:
+                stop_reason = "budget_time"
+                return False
+            return True
+
+        def run_batch(paths: list[str], stage: str) -> None:
             nonlocal total_changed, total_removed, total_moved, synced_dirs
             for raw in paths:
-                if synced_dirs >= SWEEP_BUDGET_DIRS or time.monotonic() >= deadline or stopped():
+                if not check_budget():
                     break
                 p = db.normalize_dir_path(raw)
                 if p in visited:
@@ -728,30 +772,48 @@ class Syncer:
                     applog.app("sync.reconcile_skip", path=p, error=str(exc), level="warning")
                     continue
                 synced_dirs += 1
+                stage_counts[stage] += 1
                 total_changed += res.changed
                 total_removed += res.removed
                 total_moved += res.moved
 
         # 1. 优先消化高优脏目录（包含 parents、回收站命中、新发现的非空子目录、冒泡父目录）
         #    允许在预算内连续消化本轮新标脏的子目录（如外部新建/移动的嵌套文件夹）
-        while synced_dirs < SWEEP_BUDGET_DIRS and time.monotonic() < deadline and not stopped():
+        while check_budget():
             remain = SWEEP_BUDGET_DIRS - synced_dirs
             dirty = [p for p in db.pick_dirty_dirs(min(remain, 64)) if p not in visited]
             if not dirty:
                 break
-            run_batch(dirty)
+            run_batch(dirty, "dirty")
 
         # 2. 浅层目录高频刷新（一级目录至少每小时覆核一次）
-        if synced_dirs < SWEEP_BUDGET_DIRS and time.monotonic() < deadline and not stopped():
+        if check_budget():
             shallow = db.pick_shallow_stale_dirs(now - SHALLOW_REFRESH_SEC, min(SHALLOW_PER_RUN, SWEEP_BUDGET_DIRS - synced_dirs))
-            run_batch(shallow)
+            run_batch(shallow, "shallow")
 
         # 3. 按最久未同步顺序做常规全盘轮巡
-        if synced_dirs < SWEEP_BUDGET_DIRS and time.monotonic() < deadline and not stopped():
+        if check_budget():
             stale = db.pick_stale_dirs(SWEEP_BUDGET_DIRS - synced_dirs)
-            run_batch(stale)
+            run_batch(stale, "stale")
 
-        return total_changed, total_removed, total_moved, synced_dirs
+        remaining_dirty = db.count_dirty_dirs()
+        meta = {
+            "dirty_done": stage_counts["dirty"],
+            "shallow_done": stage_counts["shallow"],
+            "stale_done": stage_counts["stale"],
+            "remaining_dirty": remaining_dirty,
+            "stop_reason": stop_reason,
+        }
+        applog.app(
+            "sync.reconcile_summary",
+            synced_dirs=synced_dirs,
+            changed=total_changed,
+            moved=total_moved,
+            removed=total_removed,
+            duration_ms=rec_timer.ms(),
+            **meta,
+        )
+        return total_changed, total_removed, total_moved, synced_dirs, meta
 
     def _detect_moved_missing_dirs(
         self,
@@ -780,6 +842,7 @@ class Syncer:
                 metas = baidu.filemetas(chunk, dlink=0, thumb=0)
             except baidu.BaiduError as exc:
                 applog.app("sync.filemetas_move_skip", path=parent_path, error=str(exc), level="warning")
+                library.log_sys("sync", "skip", parent_path, f"目录移动探测失败: {exc}")
                 return missing, set()
             for meta in metas:
                 fid = int(meta.get("fs_id") or 0)
@@ -794,7 +857,7 @@ class Syncer:
                 if new_path == "/" or new_path == old_path:
                     continue
                 self._ensure_ancestors_present(new_path)
-                db.rewrite_path(old_path, new_path, rebuild=False)
+                rewritten = db.rewrite_path(old_path, new_path, rebuild=False)
                 new_parent = db.parent_of(new_path) or "/"
                 db.mark_dir_dirty(new_path, priority=30)
                 db.mark_dir_dirty(new_parent, priority=25)
@@ -803,7 +866,15 @@ class Syncer:
                 result.changed += 1
                 result.affected_parents.add(parent_path)
                 result.affected_parents.add(new_parent)
-                library.log_sys("sync", "upsert", new_path, f"目录移动 <- {old_path}")
+                applog.app(
+                    "sync.dir_migrated",
+                    source="filemetas_missing",
+                    fs_id=fid,
+                    old_path=old_path,
+                    new_path=new_path,
+                    rewritten=rewritten,
+                )
+                library.log_sys("sync", "upsert", new_path, f"目录移动 <- {old_path}（子树 {rewritten} 项）")
         remaining = [p for p in missing if p not in moved_old_paths]
         return remaining, set(missing_real_dirs.keys()) - found_ids
 
@@ -812,13 +883,16 @@ class Syncer:
         path: str,
         local_by_path: dict[str, dict[str, Any]],
         confirmed_absent_ids: set[int],
-    ) -> bool:
+    ) -> tuple[bool, str]:
         """远端 list_dir 返回空但本地非空时，做低成本二次确认，兼顾清空同步与防接口异常误删。"""
+        local_count = len(local_by_path)
         if path == "/":
-            return False
+            applog.app("sync.empty_confirm", path=path, allowed=False, reason="root_protected", local_count=local_count, level="warning")
+            return False, "root_protected"
         state = db.get_dir_sync_state(path)
         if state and int(state.get("dir_empty") or 0) == 1:
-            return True
+            applog.app("sync.empty_confirm", path=path, allowed=True, reason="parent_dir_empty", local_count=local_count)
+            return True, "parent_dir_empty"
 
         sample_ids: list[int] = []
         # 优先抽检有真实 fs_id 的文件，再抽检有真实 fs_id 的子目录
@@ -838,7 +912,15 @@ class Syncer:
 
         if not sample_ids and confirmed_absent_ids:
             # 抽检的真实目录已经通过 filemetas 确认不存在
-            return True
+            applog.app(
+                "sync.empty_confirm",
+                path=path,
+                allowed=True,
+                reason="missing_dirs_confirmed_absent",
+                sample_ids=sorted(confirmed_absent_ids)[:5],
+                local_count=local_count,
+            )
+            return True, "missing_dirs_confirmed_absent"
 
         if not sample_ids:
             # 全部是占位目录时，往子树里抽样最多 5 个真实文件验证
@@ -850,13 +932,14 @@ class Syncer:
             sample_ids = [int(r["fs_id"]) for r in rows if int(r["fs_id"] or 0)]
             if not sample_ids:
                 # 子树下连一个真实文件都没有，纯空占位目录可直接清理
-                return True
+                applog.app("sync.empty_confirm", path=path, allowed=True, reason="synthetic_only_no_files", local_count=local_count)
+                return True, "synthetic_only_no_files"
 
         try:
             metas = baidu.filemetas(sample_ids, dlink=0, thumb=0)
         except baidu.BaiduError as exc:
-            applog.app("sync.empty_confirm_error", path=path, error=str(exc), level="warning")
-            return False
+            applog.app("sync.empty_confirm_error", path=path, sample_ids=sample_ids, error=str(exc), level="warning")
+            return False, "filemetas_error"
 
         prefix = path + "/"
         for meta in metas:
@@ -865,9 +948,24 @@ class Syncer:
                 continue
             norm_mpath = db.normalize_dir_path(mpath)
             if norm_mpath.startswith(prefix):
-                applog.app("sync.empty_guard_skip", path=path, still_present=norm_mpath, level="warning")
-                return False
-        return True
+                applog.app(
+                    "sync.empty_guard_skip",
+                    path=path,
+                    still_present=norm_mpath,
+                    sample_ids=sample_ids,
+                    local_count=local_count,
+                    level="warning",
+                )
+                return False, f"filemetas_still_present:{norm_mpath}"
+        applog.app(
+            "sync.empty_confirm",
+            path=path,
+            allowed=True,
+            reason="filemetas_all_absent",
+            sample_ids=sample_ids,
+            local_count=local_count,
+        )
+        return True, "filemetas_all_absent"
 
     def _reconcile_dir(self, path: str) -> ReconcileResult:
         norm = db.normalize_dir_path(path)
@@ -896,6 +994,7 @@ class Syncer:
                 db.mark_dir_dirty(parent, priority=50)
                 result.dir_missing = True
                 applog.app("sync.dir_missing_bubble", path=norm, parent=parent, errno=exc.errno, level="warning")
+                library.log_sys("sync", "skip", norm, f"目录远端不存在(errno={exc.errno})，已标脏父目录 {parent}")
                 return result
             raise
 
@@ -933,7 +1032,7 @@ class Syncer:
                         old_path = old["path"]
                         old_parent = old.get("parent") or "/"
                         self._ensure_ancestors_present(ipath)
-                        db.rewrite_path(old_path, ipath, rebuild=False)
+                        rewritten = db.rewrite_path(old_path, ipath, rebuild=False)
                         local_by_path.pop(old_path, None)
                         local_by_path[ipath] = {
                             "fs_id": fid,
@@ -949,8 +1048,16 @@ class Syncer:
                         result.changed += 1
                         result.affected_parents.add(old_parent)
                         result.affected_parents.add(norm)
+                        applog.app(
+                            "sync.dir_migrated",
+                            source="list_dir",
+                            fs_id=fid,
+                            old_path=old_path,
+                            new_path=ipath,
+                            rewritten=rewritten,
+                        )
                         if log_budget > 0:
-                            library.log_sys("sync", "upsert", ipath, f"目录迁移 <- {old_path}")
+                            library.log_sys("sync", "upsert", ipath, f"目录迁移 <- {old_path}（子树 {rewritten} 项）")
                             log_budget -= 1
                     elif ipath not in local_by_path:
                         result.changed += 1
@@ -981,12 +1088,23 @@ class Syncer:
                             if log_budget > 0:
                                 library.log_sys("sync", "upsert", ipath, f"size={item['size']}")
                                 log_budget -= 1
-                        elif (
-                            int(local_item["fs_id"] or 0) != fid
-                            or int(local_item["size"] or 0) != int(item["size"] or 0)
-                            or int(local_item["mtime"] or 0) != int(item["mtime"] or 0)
-                        ):
-                            result.changed += 1
+                        else:
+                            diffs: list[str] = []
+                            old_fid = int(local_item["fs_id"] or 0)
+                            old_size = int(local_item["size"] or 0)
+                            old_mtime = int(local_item["mtime"] or 0)
+                            if old_fid != fid:
+                                diffs.append(f"fs_id:{old_fid}->{fid}")
+                            if old_size != int(item["size"] or 0):
+                                diffs.append(f"size:{old_size}->{int(item['size'] or 0)}")
+                            if old_mtime != int(item["mtime"] or 0):
+                                diffs.append(f"mtime:{old_mtime}->{int(item['mtime'] or 0)}")
+                            if diffs:
+                                result.changed += 1
+                                applog.app("sync.file_attr_changed", path=ipath, diffs=diffs)
+                                if log_budget > 0:
+                                    library.log_sys("sync", "upsert", ipath, "属性更新 " + " ".join(diffs))
+                                    log_budget -= 1
 
             # 2. 写入远端直接子项，并把占位目录转正为真实 fs_id
             if normalized_remote:
@@ -1010,7 +1128,9 @@ class Syncer:
                     }
                 )
             if child_dir_meta:
-                db.update_child_dir_sync_meta(child_dir_meta, now)
+                meta_summary = db.update_child_dir_sync_meta(child_dir_meta, now)
+                if any(meta_summary.values()):
+                    applog.app("sync.child_meta", path=norm, **meta_summary)
 
             # 4. 识别消失项：先探测消失的真实目录是否被跨目录移动，再安全删除真正缺失项
             missing = [p for p in local_by_path if p not in remote_paths]
@@ -1022,14 +1142,19 @@ class Syncer:
 
             if missing:
                 can_delete = True
+                delete_reason = "增量对账发现远端已不存在"
                 if not remote_paths and local_by_path:
-                    can_delete = self._confirm_empty_dir(norm, local_by_path, confirmed_absent_ids)
+                    can_delete, empty_reason = self._confirm_empty_dir(norm, local_by_path, confirmed_absent_ids)
+                    if can_delete:
+                        delete_reason = f"增量对账确认目录已清空 ({empty_reason})"
+                    elif norm != "/":
+                        library.log_sys("sync", "skip", norm, f"空目录防误删拦截 ({empty_reason})")
                 if can_delete:
                     removed = db.delete_paths(missing, rebuild=False)
                     result.removed += removed
                     result.affected_parents.add(norm)
                     for mpath in missing[:50]:
-                        library.log_sys("sync", "remove", mpath, "增量对账发现远端已不存在")
+                        library.log_sys("sync", "remove", mpath, delete_reason)
 
             # 5. 更新当前目录的对账时间戳与空状态
             db.touch_dir_sync(

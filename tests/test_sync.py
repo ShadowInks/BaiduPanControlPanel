@@ -431,3 +431,50 @@ def test_sync_dir_and_browse_silent_check_api(monkeypatch):
     finally:
         syncer.stop_scheduler()
         config.update(access_token="", browse_silent_sync=True)
+
+
+def test_sync_diagnostic_logs_cover_attr_diff_empty_reason_and_migration_count(monkeypatch):
+    _reset_sync_state()
+    _seed_entries(
+        [
+            {"fs_id": 9000, "path": "/Diag", "isdir": 1, "server_mtime": 1_700_000_100},
+            {"fs_id": 9001, "path": "/Diag/f.bin", "isdir": 0, "size": 100, "server_mtime": 1_700_000_100},
+            {"fs_id": 9010, "path": "/Diag/Sub", "isdir": 1, "server_mtime": 1_700_000_100},
+            {"fs_id": 9011, "path": "/Diag/Sub/x.txt", "isdir": 0, "size": 5, "server_mtime": 1_700_000_100},
+            {"fs_id": 9020, "path": "/EmptyOK", "isdir": 1, "server_mtime": 1_700_000_100},
+            {"fs_id": 9021, "path": "/EmptyOK/z.txt", "isdir": 0, "size": 1, "server_mtime": 1_700_000_100},
+            {"fs_id": 9030, "path": "/EmptyGuard", "isdir": 1, "server_mtime": 1_700_000_100},
+            {"fs_id": 9031, "path": "/EmptyGuard/k.txt", "isdir": 0, "size": 1, "server_mtime": 1_700_000_100},
+        ]
+    )
+
+    remote_tree = {
+        "/Diag": [
+            {"fs_id": 9001, "path": "/Diag/f.bin", "isdir": 0, "size": 250, "server_mtime": 1_800_000_000},
+            {"fs_id": 9010, "path": "/Diag/Sub2", "isdir": 1, "server_mtime": 1_800_000_000, "dir_empty": 0},
+        ],
+        "/EmptyOK": [],
+        "/EmptyGuard": [],
+    }
+    monkeypatch.setattr(baidu, "list_dir", lambda path, start=0, limit=1000: {"list": remote_tree.get(path, []), "errno": 0})
+    monkeypatch.setattr(
+        baidu,
+        "filemetas",
+        lambda fs_ids, dlink=0, thumb=0: (
+            [{"fs_id": 9031, "path": "/EmptyGuard/k.txt", "isdir": 0}] if 9031 in fs_ids else []
+        ),
+    )
+
+    syncer.sync_dir("/Diag")
+    syncer.sync_dir("/EmptyOK")
+    syncer.sync_dir("/EmptyGuard")
+
+    conn = db.connect()
+    attr_log = conn.execute("SELECT detail FROM syslog WHERE action='upsert' AND path='/Diag/f.bin'").fetchone()
+    assert attr_log is not None and "size:100->250" in attr_log["detail"]
+    mig_log = conn.execute("SELECT detail FROM syslog WHERE action='upsert' AND path='/Diag/Sub2'").fetchone()
+    assert mig_log is not None and "子树 2 项" in mig_log["detail"]
+    rm_log = conn.execute("SELECT detail FROM syslog WHERE action='remove' AND path='/EmptyOK/z.txt'").fetchone()
+    assert rm_log is not None and "filemetas_all_absent" in rm_log["detail"]
+    guard_log = conn.execute("SELECT detail FROM syslog WHERE action='skip' AND path='/EmptyGuard'").fetchone()
+    assert guard_log is not None and "空目录防误删拦截" in guard_log["detail"]

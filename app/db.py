@@ -707,11 +707,12 @@ def touch_dir_sync(
         )
 
 
-def update_child_dir_sync_meta(rows: Iterable[dict[str, Any]], now: int) -> None:
+def update_child_dir_sync_meta(rows: Iterable[dict[str, Any]], now: int) -> dict[str, int]:
     """父目录对账时更新直接子目录的远端元数据；若远端 mtime 推进或变为非空/空状态变化，自动标脏。"""
+    summary = {"pruned_empty": 0, "marked_dirty_empty": 0, "marked_dirty_mtime": 0}
     items = list(rows)
     if not items:
-        return
+        return summary
     with tx() as c:
         for item in items:
             path = normalize_dir_path(item["path"])
@@ -732,14 +733,17 @@ def update_child_dir_sync_meta(rows: Iterable[dict[str, Any]], now: int) -> None
                 last_synced = max(last_synced, int(now))
                 dirty = 0
                 priority = 0
+                summary["pruned_empty"] += 1
             elif dir_empty == 1 and has_local_children:
                 # 远端已变空但本地仍有残留子项，高优标脏清理
                 dirty = 1
                 priority = max(priority, 35)
+                summary["marked_dirty_empty"] += 1
             elif prev_mtime > 0 and remote_mtime > prev_mtime:
                 # 远端目录修改时间推进，高优标脏对账
                 dirty = 1
                 priority = max(priority, 35)
+                summary["marked_dirty_mtime"] += 1
             c.execute(
                 """
                 INSERT INTO dir_sync_state(path, fs_id, remote_mtime, dir_empty, last_synced_at, dirty, priority)
@@ -754,6 +758,12 @@ def update_child_dir_sync_meta(rows: Iterable[dict[str, Any]], now: int) -> None
                 """,
                 (path, fs_id, remote_mtime, dir_empty, last_synced, dirty, priority),
             )
+    return summary
+
+
+def count_dirty_dirs() -> int:
+    row = connect().execute("SELECT COUNT(*) AS n FROM dir_sync_state WHERE dirty = 1").fetchone()
+    return int(row["n"] or 0)
 
 
 def get_dir_sync_state(path: str) -> dict[str, Any] | None:
