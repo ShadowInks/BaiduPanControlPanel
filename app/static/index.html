@@ -38,6 +38,7 @@
       <button data-view="clean" class="nav-btn">清理建议</button>
       <div class="nav-group">系统</div>
       <button data-view="logs" class="nav-btn">操作日志</button>
+      <button data-view="sysLogs" class="nav-btn">系统日志</button>
       <button data-view="apiLogs" class="nav-btn">接口日志</button>
       <button data-view="settings" class="nav-btn">设置</button>
     </nav>
@@ -227,7 +228,6 @@
         <div class="row">
           <select id="logKind">
             <option value="">全部</option>
-            <option value="sync">增量更新</option>
             <option value="file">文件操作</option>
             <option value="recycle">回收站</option>
             <option value="favorite">收藏</option>
@@ -240,6 +240,24 @@
           <button id="btnLogRefresh">刷新</button>
         </div>
         <table id="logTable"></table>
+      </article>
+    </section>
+
+    <section id="view-sysLogs" class="view hidden">
+      <article class="card">
+        <div class="row">
+          <select id="sysLogAction">
+            <option value="">全部</option>
+            <option value="start">开始</option>
+            <option value="done">完成</option>
+            <option value="upsert">更新</option>
+            <option value="remove">清理</option>
+            <option value="error">失败</option>
+            <option value="skip">跳过</option>
+          </select>
+          <button id="btnSysLogRefresh">刷新</button>
+        </div>
+        <table id="sysLogTable"></table>
       </article>
     </section>
 

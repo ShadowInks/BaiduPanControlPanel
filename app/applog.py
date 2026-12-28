@@ -301,6 +301,10 @@ def op(kind: str, action: str, **fields: Any) -> None:
     emit("op", f"{kind}.{action}", kind=kind, action=action, **fields)
 
 
+def sys(kind: str, action: str, **fields: Any) -> None:
+    emit("sys", f"{kind}.{action}", kind=kind, action=action, **fields)
+
+
 def app(event: str, level: str = "info", **fields: Any) -> None:
     emit("app", event, level=level, **fields)
 

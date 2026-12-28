@@ -89,6 +89,17 @@ CREATE TABLE IF NOT EXISTS oplog (
 );
 CREATE INDEX IF NOT EXISTS idx_oplog_ts ON oplog(ts DESC);
 
+CREATE TABLE IF NOT EXISTS syslog (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  action TEXT NOT NULL,
+  path TEXT,
+  detail TEXT,
+  duration_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_syslog_ts ON syslog(ts DESC);
+
 CREATE TABLE IF NOT EXISTS photo_meta (
   fs_id INTEGER PRIMARY KEY,
   date_taken INTEGER

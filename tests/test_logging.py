@@ -132,6 +132,32 @@ def test_app_log_accepts_category_field_without_crashing():
     assert scan["file_category"] == "3"
 
 
+def test_auto_sync_logs_stay_out_of_operation_log():
+    from app import library
+
+    db.init()
+    library.log_op("sync", "manual", "/", "手动触发增量更新")
+    library.log_op("file", "preview", "", "fs_id=1")
+    library.log_sys("sync", "done", "/", "更新 2，清理 0")
+    db.connect().execute(
+        "INSERT INTO oplog(ts, kind, action, path, detail) VALUES(?,?,?,?,?)",
+        (1, "sync", "done", "/", "更新 0，清理 0"),
+    )
+    db.connect().commit()
+
+    client = TestClient(app)
+    _unlock(client)
+    ops = client.get("/api/logs", params={"limit": 50}).json()["items"]
+    assert any(item.get("kind") == "sync" and item.get("action") == "manual" for item in ops)
+    assert not any(item.get("kind") == "sync" and item.get("action") != "manual" for item in ops)
+    sys_items = client.get("/api/sys-logs", params={"limit": 50}).json()["items"]
+    assert any(item.get("action") == "done" and "更新 2" in (item.get("detail") or "") for item in sys_items)
+    assert any(item.get("action") == "done" and "更新 0" in (item.get("detail") or "") for item in sys_items)
+    filtered = client.get("/api/logs", params={"kind": "sync"}).json()["items"]
+    assert filtered
+    assert all(item.get("action") == "manual" for item in filtered)
+
+
 def test_client_log_accepts_frontend_events():
     client = TestClient(app)
     _unlock(client)

@@ -31,16 +31,69 @@ def log_op(
 
 
 def list_logs(limit: int = 200, kind: str = "") -> list[dict[str, Any]]:
-    if kind:
+    if kind == "sync":
+        rows = db.connect().execute(
+            "SELECT * FROM oplog WHERE kind=? AND action=? ORDER BY id DESC LIMIT ?",
+            (kind, "manual", limit),
+        ).fetchall()
+    elif kind:
         rows = db.connect().execute(
             "SELECT * FROM oplog WHERE kind=? ORDER BY id DESC LIMIT ?",
             (kind, limit),
         ).fetchall()
     else:
         rows = db.connect().execute(
-            "SELECT * FROM oplog ORDER BY id DESC LIMIT ?",
+            """
+            SELECT * FROM oplog
+            WHERE NOT (kind='sync' AND action!='manual')
+            ORDER BY id DESC LIMIT ?
+            """,
             (limit,),
         ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def log_sys(
+    kind: str,
+    action: str,
+    path: str = "",
+    detail: str = "",
+    duration_ms: int | None = None,
+) -> None:
+    with db.tx() as conn:
+        conn.execute(
+            """
+            INSERT INTO syslog(ts, kind, action, path, detail, duration_ms)
+            VALUES(?,?,?,?,?,?)
+            """,
+            (int(time.time()), kind, action, path, detail, duration_ms),
+        )
+    applog.sys(kind, action, path=path, detail=detail, duration_ms=duration_ms)
+
+
+def list_sys_logs(limit: int = 200, action: str = "") -> list[dict[str, Any]]:
+    clauses_new = []
+    clauses_old = ["kind='sync'", "action!='manual'"]
+    params_new: list[Any] = []
+    params_old: list[Any] = []
+    if action:
+        clauses_new.append("action=?")
+        params_new.append(action)
+        clauses_old.append("action=?")
+        params_old.append(action)
+    where_new = f"WHERE {' AND '.join(clauses_new)}" if clauses_new else ""
+    rows = db.connect().execute(
+        f"""
+        SELECT ts, kind, action, path, detail, duration_ms FROM syslog
+        {where_new}
+        UNION ALL
+        SELECT ts, kind, action, path, detail, duration_ms FROM oplog
+        WHERE {' AND '.join(clauses_old)}
+        ORDER BY ts DESC
+        LIMIT ?
+        """,
+        [*params_new, *params_old, limit],
+    ).fetchall()
     return [dict(r) for r in rows]
 
 

@@ -136,7 +136,8 @@ const titles = {
   search: ["搜索", "在本地索引里按名称、路径、类型、大小和时间查找。"],
   photos: ["图片墙", "按拍摄时间或目录分组浏览图片。"],
   recycle: ["回收站", "查看并恢复误删文件。"],
-  logs: ["操作日志", "回看登录、浏览、搜索、文件操作和增量更新记录。"],
+  logs: ["操作日志", "回看登录、浏览、搜索和文件操作等用户操作。"],
+  sysLogs: ["系统日志", "回看自动增量更新的开始、完成、文件变更和失败原因。"],
   apiLogs: ["接口日志", "单独查看本站接口和百度接口的请求、回包与耗时。"],
   overview: ["总览", "对照网盘配额和已索引文件，先看一级目录谁最占空间。"],
   tree: ["目录占用", "按文件夹下钻，找出真正吃容量的路径。"],
@@ -659,6 +660,7 @@ async function loadCurrent() {
     if (state.view === "photos") await loadPhotos(true);
     if (state.view === "recycle") await loadRecycle();
     if (state.view === "logs") await loadLogs();
+    if (state.view === "sysLogs") await loadSysLogs();
     if (state.view === "apiLogs") await loadApiLogs();
   } catch (err) {
     toast(err.message);
@@ -3670,6 +3672,19 @@ async function loadLogs() {
   ], data.items || []);
 }
 
+async function loadSysLogs() {
+  const action = $("sysLogAction").value;
+  const data = await api(`/api/sys-logs?limit=500&action=${encodeURIComponent(action)}`);
+  table($("sysLogTable"), [
+    { title: "时间", render: (r) => fmtTime(r.ts) },
+    { title: "类型", key: "kind" },
+    { title: "动作", key: "action" },
+    { title: "路径", key: "path" },
+    { title: "详情", key: "detail" },
+    { title: "耗时", render: (r) => (r.duration_ms == null ? "" : `${r.duration_ms} ms`) },
+  ], data.items || []);
+}
+
 function prettyJson(value) {
   try {
     return JSON.stringify(value ?? null, null, 2);
@@ -3808,6 +3823,8 @@ $("btnRecycleRestore").onclick = async () => {
 };
 $("btnLogRefresh").onclick = loadLogs;
 $("logKind").onchange = loadLogs;
+$("btnSysLogRefresh").onclick = loadSysLogs;
+$("sysLogAction").onchange = loadSysLogs;
 $("btnApiLogRefresh").onclick = loadApiLogs;
 $("apiLogSource").onchange = loadApiLogs;
 $("apiLogStatus").onchange = loadApiLogs;

@@ -239,6 +239,7 @@ def _startup() -> None:
 
 @app.on_event("shutdown")
 def _shutdown() -> None:
+    syncer.stop_scheduler()
     applog.app("shutdown")
 
 
@@ -1690,6 +1691,13 @@ def api_client_log(body: ClientLogIn, request: Request) -> dict[str, Any]:
 @app.get("/api/logs")
 def api_logs(limit: int = 500, kind: str = "") -> dict[str, Any]:
     return {"items": library.list_logs(limit=max(1, min(limit, 500)), kind=kind)}
+
+
+@app.get("/api/sys-logs")
+def api_sys_logs(limit: int = 500, action: str = "") -> dict[str, Any]:
+    if action not in {"", "start", "done", "upsert", "remove", "error", "skip"}:
+        raise HTTPException(400, "系统日志类型无效")
+    return {"items": library.list_sys_logs(limit=max(1, min(limit, 500)), action=action)}
 
 
 @app.get("/api/api-logs")

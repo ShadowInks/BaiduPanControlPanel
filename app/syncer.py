@@ -35,6 +35,10 @@ class Syncer:
 
     def stop_scheduler(self) -> None:
         self._stop.set()
+        thread = self._thread
+        if thread and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=25)
+        self._thread = None
 
     def _loop(self) -> None:
         while not self._stop.is_set():
@@ -78,6 +82,7 @@ class Syncer:
         job_token = applog.job_id_var.set(f"sync-{started}")
         timer = applog.Timer()
         applog.app("sync.start", started_at=started)
+        library.log_sys("sync", "start", "/", "开始增量更新")
         previous = db.kv_get("sync.status", {}) or {}
         db.kv_set(
             "sync.status",
@@ -94,7 +99,7 @@ class Syncer:
             if changed or removed:
                 db.rebuild_dir_stats()
                 analyzer.rebuild_analysis_cache()
-            library.log_op("sync", "done", "/", f"更新 {changed}，清理 {removed}")
+            library.log_sys("sync", "done", "/", f"更新 {changed}，清理 {removed}", duration_ms=int(timer.ms()))
             db.kv_set(
                 "sync.status",
                 {
@@ -115,6 +120,7 @@ class Syncer:
                 duration_ms=timer.ms(),
             )
         except Exception as exc:
+            library.log_sys("sync", "error", "/", str(exc), duration_ms=int(timer.ms()))
             applog.error("sync.error", exc, duration_ms=timer.ms())
             raise
         finally:
@@ -201,7 +207,7 @@ class Syncer:
                     self._ingest(fresh)
                     changed += len(really_changed)
                     for item in really_changed[:50]:
-                        library.log_op("sync", "upsert", item.get("path") or "", f"mtime={item.get('server_mtime')}")
+                        library.log_sys("sync", "upsert", item.get("path") or "", f"mtime={item.get('server_mtime')}")
                 if stop or not int(page.get("has_more") or 0):
                     break
                 start = int(page.get("cursor") or 0)
@@ -238,6 +244,7 @@ class Syncer:
             try:
                 removed += self._reconcile_dir(path)
             except baidu.BaiduError as exc:
+                library.log_sys("sync", "skip", path, str(exc))
                 applog.app("sync.reconcile_skip", path=path, error=str(exc), level="warning")
                 continue
         return removed
@@ -272,7 +279,7 @@ class Syncer:
             return 0
         removed = db.delete_paths(missing, rebuild=False)
         for path in missing[:50]:
-            library.log_op("sync", "remove", path, "增量对账发现远端已不存在")
+            library.log_sys("sync", "remove", path, "增量对账发现远端已不存在")
         return removed
 
 
