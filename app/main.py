@@ -73,12 +73,32 @@ _UNSAFE_INLINE_EXTS = {
     ".mhtml", ".mht", ".js", ".mjs", ".swf",
 }
 _PLAIN_TEXT_PREVIEW_EXTS = {".txt", ".md", ".json", ".csv", ".log"}
+_VIDEO_HEAD_LIMIT = 2 * 1024 * 1024
+_VIDEO_HEAD_TTL = 600
+_VIDEO_HEAD_MAX = 16
+_video_head_lock = threading.Lock()
+_video_head_cache: dict[int, tuple[float, bytes, str]] = {}
+_video_tail_cache: dict[int, tuple[float, int, bytes, str]] = {}
+_VIDEO_PREVIEW_EXTS = {
+    ".mp4", ".m4v", ".webm", ".mov", ".mkv", ".avi", ".wmv", ".flv", ".f4v",
+    ".ts", ".mts", ".m2ts", ".3gp", ".insv", ".lrv",
+}
 _PREVIEW_MEDIA_TYPES = {
     ".mp4": "video/mp4",
     ".m4v": "video/mp4",
+    ".insv": "video/mp4",
+    ".lrv": "video/mp4",
+    ".f4v": "video/mp4",
     ".webm": "video/webm",
     ".mov": "video/quicktime",
     ".mkv": "video/x-matroska",
+    ".avi": "video/x-msvideo",
+    ".wmv": "video/x-ms-wmv",
+    ".flv": "video/x-flv",
+    ".ts": "video/mp2t",
+    ".mts": "video/mp2t",
+    ".m2ts": "video/mp2t",
+    ".3gp": "video/3gpp",
     ".mp3": "audio/mpeg",
     ".m4a": "audio/mp4",
     ".aac": "audio/aac",
@@ -112,13 +132,31 @@ def static_asset_hash(name: str) -> str:
     return digest
 
 
-def render_index_html() -> str:
-    html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
-    css_hash = static_asset_hash("style.css")
-    js_hash = static_asset_hash("app.js")
-    html = html.replace('href="/static/style.css"', f'href="/static/style.css?v={css_hash}"')
-    html = _APP_JS_SRC_RE.sub(f'src="/static/app.js?v={js_hash}"', html)
+def current_theme() -> str:
+    try:
+        return config.normalize_theme(config.load().get("theme"))
+    except config.ConfigError:
+        return config.DEFAULT_THEME
+
+
+def render_page_html(name: str) -> str:
+    html = (STATIC_DIR / name).read_text(encoding="utf-8")
+    theme = current_theme()
+    html = html.replace('data-theme="qianning"', f'data-theme="{theme}"', 1)
+    html = html.replace('var fallback = "qianning";', f'var fallback = "{theme}";', 1)
+    if name == "index.html":
+        css_hash = static_asset_hash("style.css")
+        js_hash = static_asset_hash("app.js")
+        html = html.replace('href="/static/style.css"', f'href="/static/style.css?v={css_hash}"')
+        html = _APP_JS_SRC_RE.sub(f'src="/static/app.js?v={js_hash}"', html)
+    elif 'href="/static/style.css"' in html:
+        css_hash = static_asset_hash("style.css")
+        html = html.replace('href="/static/style.css"', f'href="/static/style.css?v={css_hash}"')
     return html
+
+
+def render_index_html() -> str:
+    return render_page_html("index.html")
 
 
 def _apply_cache_headers(request: Request, response) -> None:
@@ -161,7 +199,7 @@ async def gate(request: Request, call_next):
     path = request.url.path
     mode = _access_mode()
     if mode == "locked":
-        open_paths = {"/", "/api/session", "/api/client-log", "/static/locked.html"}
+        open_paths = {"/", "/api/session", "/api/client-log", "/static/locked.html", "/static/style.css"}
         if path in open_paths:
             response = await call_next(request)
             _apply_cache_headers(request, response)
@@ -171,7 +209,7 @@ async def gate(request: Request, call_next):
         _apply_security_headers(response)
         return response
     if mode == "setup":
-        open_paths = {"/", "/api/session", "/api/setup", "/api/client-log", "/static/setup.html"}
+        open_paths = {"/", "/api/session", "/api/setup", "/api/client-log", "/static/setup.html", "/static/style.css"}
         if path in open_paths:
             response = await call_next(request)
             _apply_cache_headers(request, response)
@@ -180,7 +218,7 @@ async def gate(request: Request, call_next):
         response = JSONResponse({"detail": "请先同时设置访问密码和授权配置"}, status_code=401)
         _apply_security_headers(response)
         return response
-    open_paths = {"/", "/api/login", "/api/session", "/api/client-log", "/static/login.html"}
+    open_paths = {"/", "/api/login", "/api/session", "/api/client-log", "/static/login.html", "/static/style.css"}
     if path in open_paths or _authed(request):
         response = await call_next(request)
         _apply_cache_headers(request, response)
@@ -252,9 +290,13 @@ class SettingsIn(BaseModel):
     click_preview_enabled: bool | None = None
     list_mode: str | None = None
     browse_mode: str | None = None
+    photo_group: str | None = None
+    photo_size: str | None = None
     sync_enabled: bool | None = None
     sync_interval_min: int | None = None
+    api_log_enabled: bool | None = None
     site_password: str | None = None
+    theme: str | None = None
 
 
 class LoginIn(BaseModel):
@@ -942,6 +984,14 @@ def api_settings(body: SettingsIn, request: Request) -> JSONResponse:
         raise HTTPException(400, "显示模式无效")
     if payload.get("browse_mode") not in {None, "folder", "tree"}:
         raise HTTPException(400, "浏览模式无效")
+    if payload.get("photo_group") not in {None, "date", "dir"}:
+        raise HTTPException(400, "图片墙分组无效")
+    if payload.get("photo_size") not in {None, "small", "medium", "large"}:
+        raise HTTPException(400, "图片墙大小无效")
+    if "theme" in payload:
+        if payload["theme"] not in config.THEMES:
+            raise HTTPException(400, "主题无效")
+        payload["theme"] = config.normalize_theme(payload["theme"])
     if "site_password" in payload:
         raise HTTPException(400, "访问密码需要和授权配置一起管理，不能在普通设置里单独修改")
     config.update(**payload)
@@ -1081,10 +1131,13 @@ class CleanupStreamingResponse(StreamingResponse):
             self._run_cleanup()
 
 
-def _stream_remote(remote, media_type: str, headers: dict[str, str] | None = None, status_code: int = 200):
+def _stream_remote(remote, media_type: str, headers: dict[str, str] | None = None, status_code: int = 200, on_chunk=None):
     def chunks():
         try:
-            yield from remote.iter_content(64 * 1024)
+            for chunk in remote.iter_content(64 * 1024):
+                if on_chunk:
+                    on_chunk(chunk)
+                yield chunk
         finally:
             baidu.release_response(remote)
 
@@ -1094,6 +1147,153 @@ def _stream_remote(remote, media_type: str, headers: dict[str, str] | None = Non
         status_code=status_code,
         media_type=media_type,
         headers=headers or {},
+    )
+
+
+def _video_head_get(fs_id: int) -> tuple[bytes, str] | None:
+    now = time.time()
+    with _video_head_lock:
+        hit = _video_head_cache.get(fs_id)
+        if not hit:
+            return None
+        ts, data, media_type = hit
+        if now - ts > _VIDEO_HEAD_TTL or not data:
+            _video_head_cache.pop(fs_id, None)
+            return None
+        return data, media_type
+
+
+def _video_head_store(fs_id: int, data: bytes, media_type: str) -> None:
+    if not data:
+        return
+    with _video_head_lock:
+        _video_head_cache[fs_id] = (time.time(), data[:_VIDEO_HEAD_LIMIT], media_type or "video/mp4")
+        if len(_video_head_cache) <= _VIDEO_HEAD_MAX:
+            return
+        overflow = len(_video_head_cache) - _VIDEO_HEAD_MAX
+        for old_id, _ in sorted(_video_head_cache.items(), key=lambda item: item[1][0])[:overflow]:
+            _video_head_cache.pop(old_id, None)
+
+
+def _video_tail_get(fs_id: int) -> tuple[int, bytes, str] | None:
+    now = time.time()
+    with _video_head_lock:
+        hit = _video_tail_cache.get(fs_id)
+        if not hit:
+            return None
+        ts, start, data, media_type = hit
+        if now - ts > _VIDEO_HEAD_TTL or not data:
+            _video_tail_cache.pop(fs_id, None)
+            return None
+        return start, data, media_type
+
+
+def _video_tail_store(fs_id: int, start: int, data: bytes, media_type: str) -> None:
+    if not data:
+        return
+    with _video_head_lock:
+        _video_tail_cache[fs_id] = (time.time(), start, data[-_VIDEO_HEAD_LIMIT:], media_type or "video/mp4")
+        if len(_video_tail_cache) <= _VIDEO_HEAD_MAX:
+            return
+        overflow = len(_video_tail_cache) - _VIDEO_HEAD_MAX
+        for old_id, _ in sorted(_video_tail_cache.items(), key=lambda item: item[1][0])[:overflow]:
+            _video_tail_cache.pop(old_id, None)
+
+
+def _parse_bytes_range(header: str | None, total: int) -> tuple[int, int, bool]:
+    if total <= 0:
+        return 0, 0, False
+    if not header or not header.startswith("bytes="):
+        return 0, total - 1, False
+    spec = header.split("=", 1)[1]
+    left, _, right = spec.partition("-")
+    try:
+        if not left and right:
+            suffix = int(right)
+            start = max(0, total - suffix)
+            end = total - 1
+        else:
+            start = int(left) if left else 0
+            end = int(right) if right else total - 1
+    except ValueError:
+        return 0, total - 1, False
+    start = max(0, min(start, total - 1))
+    end = max(start, min(end, total - 1))
+    return start, end, True
+
+
+def _stream_cached_bytes(
+    *,
+    data: bytes,
+    data_start: int,
+    media_type: str,
+    start: int,
+    end: int,
+    total: int,
+    ranged: bool,
+    headers: dict[str, str],
+):
+    rel_start = start - data_start
+    rel_end = end - data_start
+
+    def chunks():
+        yield data[rel_start : rel_end + 1]
+
+    out = dict(headers)
+    out["Accept-Ranges"] = "bytes"
+    out["Content-Length"] = str(end - start + 1)
+    if ranged:
+        out["Content-Range"] = f"bytes {start}-{end}/{total}"
+    return CleanupStreamingResponse(
+        chunks(),
+        cleanup=lambda: None,
+        status_code=206 if ranged else 200,
+        media_type=media_type,
+        headers=out,
+    )
+
+
+def _stream_video_head_then_tail(
+    *,
+    fs_id: int,
+    dlink: str,
+    head: bytes,
+    media_type: str,
+    start: int,
+    end: int,
+    total: int,
+    ranged: bool,
+    headers: dict[str, str],
+):
+    need_tail = end >= len(head)
+    remote_box: dict[str, Any] = {"remote": None}
+
+    def chunks():
+        remote = None
+        try:
+            if start < len(head):
+                yield head[start : min(len(head), end + 1)]
+            if need_tail:
+                tail_start = max(len(head), start)
+                remote = baidu.open_dlink(dlink, f"bytes={tail_start}-{end}")
+                remote_box["remote"] = remote
+                yield from remote.iter_content(64 * 1024)
+        finally:
+            if remote is not None:
+                baidu.release_response(remote)
+                remote_box["remote"] = None
+
+    out = dict(headers)
+    out["Accept-Ranges"] = "bytes"
+    out["Content-Length"] = str(end - start + 1)
+    if ranged:
+        out["Content-Range"] = f"bytes {start}-{end}/{total}"
+    return CleanupStreamingResponse(
+        chunks(),
+        cleanup=lambda: baidu.release_response(remote_box["remote"]) if remote_box["remote"] is not None else None,
+        status_code=206 if ranged else 200,
+        media_type=media_type,
+        headers=out,
     )
 
 
@@ -1161,15 +1361,59 @@ def _stream_remote_file(fs_id: int, request: Request, download: bool):
     dlink = meta.get("dlink")
     if not dlink:
         raise HTTPException(400, "无法获取文件地址")
+    filename = meta.get("filename") or meta.get("server_filename") or "file"
+    lower_name = filename.lower()
+    ext = ("." + lower_name.rsplit(".", 1)[-1]) if "." in lower_name else ""
+    total = int(meta.get("size") or 0)
+    is_video = (not download) and ext in _VIDEO_PREVIEW_EXTS
+    start, end, ranged = _parse_bytes_range(request.headers.get("range"), total)
+    cached_head = _video_head_get(fs_id) if is_video and total > 0 else None
+    cached_tail = _video_tail_get(fs_id) if is_video and total > 0 else None
+    if cached_tail and start >= cached_tail[0] and end < cached_tail[0] + len(cached_tail[1]):
+        media_type = cached_tail[2] or _PREVIEW_MEDIA_TYPES.get(ext) or "video/mp4"
+        headers = {
+            "X-Content-Type-Options": "nosniff",
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "private, max-age=600",
+            "Content-Disposition": f"inline; filename=\"download\"; filename*=UTF-8''{quote(filename)}",
+            "Content-Type": media_type,
+        }
+        return _stream_cached_bytes(
+            data=cached_tail[1],
+            data_start=cached_tail[0],
+            media_type=media_type,
+            start=start,
+            end=end,
+            total=total,
+            ranged=ranged or bool(request.headers.get("range")),
+            headers=headers,
+        )
+    if cached_head and start < len(cached_head[0]):
+        media_type = cached_head[1] or _PREVIEW_MEDIA_TYPES.get(ext) or "video/mp4"
+        headers = {
+            "X-Content-Type-Options": "nosniff",
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "private, max-age=600",
+            "Content-Disposition": f"inline; filename=\"download\"; filename*=UTF-8''{quote(filename)}",
+            "Content-Type": media_type,
+        }
+        return _stream_video_head_then_tail(
+            fs_id=fs_id,
+            dlink=dlink,
+            head=cached_head[0],
+            media_type=media_type,
+            start=start,
+            end=end,
+            total=total,
+            ranged=ranged or bool(request.headers.get("range")),
+            headers=headers,
+        )
     remote = baidu.open_dlink(dlink, request.headers.get("range"))
     headers = {"X-Content-Type-Options": "nosniff", "Accept-Ranges": "bytes"}
     for key in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"):
         if remote.headers.get(key):
             headers[key] = remote.headers[key]
-    filename = meta.get("filename") or meta.get("server_filename") or "file"
     raw_ct = (remote.headers.get("Content-Type") or "application/octet-stream").split(";", 1)[0].strip().lower()
-    lower_name = filename.lower()
-    ext = ("." + lower_name.rsplit(".", 1)[-1]) if "." in lower_name else ""
     media_type = remote.headers.get("Content-Type") or "application/octet-stream"
     disposition = "attachment" if download else "inline"
     if not download:
@@ -1180,17 +1424,51 @@ def _stream_remote_file(fs_id: int, request: Request, download: bool):
         elif ext in _PLAIN_TEXT_PREVIEW_EXTS:
             media_type = "text/plain; charset=utf-8"
             headers["Content-Type"] = media_type
-        elif ext in _PREVIEW_MEDIA_TYPES and raw_ct in {"", "application/octet-stream", "binary/octet-stream"}:
+        elif ext in _PREVIEW_MEDIA_TYPES and (
+            raw_ct in {"", "application/octet-stream", "binary/octet-stream"} or ext in _VIDEO_PREVIEW_EXTS
+        ):
             media_type = _PREVIEW_MEDIA_TYPES[ext]
             headers["Content-Type"] = media_type
     headers["Accept-Ranges"] = "bytes"
+    if not download:
+        headers["Cache-Control"] = "private, max-age=600"
     headers["Content-Disposition"] = f"{disposition}; filename=\"download\"; filename*=UTF-8''{quote(filename)}"
-    return _stream_remote(
+    head_buf = bytearray()
+    tail_buf = bytearray()
+    range_header = request.headers.get("range") or ""
+    cache_head = is_video and (not range_header or range_header.startswith("bytes=0-"))
+    cache_tail = is_video and total > 0 and end >= total - 1 and start >= max(0, total - _VIDEO_HEAD_LIMIT)
+
+    def remember_head(chunk: bytes) -> None:
+        if cache_head and len(head_buf) < _VIDEO_HEAD_LIMIT:
+            need = _VIDEO_HEAD_LIMIT - len(head_buf)
+            head_buf.extend(chunk[:need])
+            if len(head_buf) >= _VIDEO_HEAD_LIMIT:
+                _video_head_store(fs_id, bytes(head_buf), media_type)
+        if cache_tail:
+            tail_buf.extend(chunk)
+            if len(tail_buf) > _VIDEO_HEAD_LIMIT:
+                del tail_buf[:-_VIDEO_HEAD_LIMIT]
+
+    response = _stream_remote(
         remote,
         media_type,
         headers,
         remote.status_code,
+        on_chunk=remember_head if (cache_head or cache_tail) else None,
     )
+    if cache_head or cache_tail:
+        original_cleanup = response._cleanup
+
+        def cleanup_and_store() -> None:
+            original_cleanup()
+            if head_buf:
+                _video_head_store(fs_id, bytes(head_buf), media_type)
+            if tail_buf:
+                _video_tail_store(fs_id, start, bytes(tail_buf), media_type)
+
+        response._cleanup = cleanup_and_store
+    return response
 
 
 @app.get("/api/download")
@@ -1204,9 +1482,9 @@ def api_download(fs_id: int, request: Request):
 
 
 @app.get("/api/preview/file")
-def api_preview_file(fs_id: int, request: Request):
+def api_preview_file(fs_id: int, request: Request, prefetch: int = 0):
     try:
-        library.log_op("file", "preview", "", f"fs_id={fs_id}")
+        library.log_op("file", "preview_prefetch" if prefetch else "preview", "", f"fs_id={fs_id}")
         return _stream_remote_file(fs_id, request, download=False)
     except baidu.BaiduError as exc:
         library.log_op("file", "preview_fail", "", f"fs_id={fs_id} error={exc}")
@@ -1414,15 +1692,36 @@ def api_logs(limit: int = 500, kind: str = "") -> dict[str, Any]:
     return {"items": library.list_logs(limit=max(1, min(limit, 500)), kind=kind)}
 
 
+@app.get("/api/api-logs")
+def api_api_logs(
+    limit: int = 200,
+    source: str = "",
+    q: str = "",
+    status: str = "",
+    min_ms: float = 0,
+) -> dict[str, Any]:
+    if source not in {"", "local", "baidu"}:
+        raise HTTPException(400, "日志来源无效")
+    if status not in {"", "ok", "fail"}:
+        raise HTTPException(400, "状态筛选无效")
+    return applog.list_api_logs(
+        limit=max(1, min(limit, 500)),
+        source=source,
+        query=q,
+        status=status,
+        min_ms=max(0, float(min_ms or 0)),
+    )
+
+
 @app.get("/")
 def index(request: Request):
     mode = _access_mode()
     if mode == "locked":
-        return FileResponse(STATIC_DIR / "locked.html")
+        return HTMLResponse(render_page_html("locked.html"))
     if mode == "setup":
-        return FileResponse(STATIC_DIR / "setup.html")
+        return HTMLResponse(render_page_html("setup.html"))
     if not _authed(request):
-        return FileResponse(STATIC_DIR / "login.html")
+        return HTMLResponse(render_page_html("login.html"))
     return HTMLResponse(render_index_html())
 
 

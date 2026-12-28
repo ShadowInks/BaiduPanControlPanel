@@ -1,19 +1,111 @@
 const $ = (id) => document.getElementById(id);
+const THEMES = [
+  { id: "sumo", name: "素墨", bg: "#f6f4f0", side: "#efece6", accent: "#1c1a17" },
+  { id: "qingkong", name: "晴空", bg: "#f3f6fa", side: "#e8eef5", accent: "#1d6fd8" },
+  { id: "yehang", name: "夜航", bg: "#0b1220", side: "#10192b", accent: "#8cbcff" },
+  { id: "shatao", name: "砂陶", bg: "#f4ece3", side: "#eadfd2", accent: "#c45c26" },
+  { id: "qingci", name: "青瓷", bg: "#eef4f1", side: "#e2ece7", accent: "#2f6f62" },
+  { id: "shimo", name: "石墨橙", bg: "#16181d", side: "#1c1f26", accent: "#ff6a2b" },
+  { id: "xinhao", name: "信号柠", bg: "#0d0e10", side: "#111214", accent: "#c8f031" },
+  { id: "huining", name: "冷灰柠", bg: "#e9ecef", side: "#f4f5f7", accent: "#c8f031" },
+  { id: "maofan", name: "猫饭浅", bg: "#f4f6f9", side: "#ffffff", accent: "#18a3ba" },
+  { id: "maoye", name: "猫饭深", bg: "#141619", side: "#1d2025", accent: "#3ccae0" },
+  { id: "taotu", name: "陶土", bg: "#F3F1EA", side: "#EFECE3", accent: "#D97757" },
+  { id: "taoye", name: "陶土夜", bg: "#1D1C1A", side: "#262522", accent: "#E0886A" },
+  { id: "wulan", name: "雾蓝", bg: "#EFF1F5", side: "#E7EAF0", accent: "#4D6FAE" },
+  { id: "muzi", name: "暮紫", bg: "#F3F0F2", side: "#ECE7EB", accent: "#9A5F8E" },
+  { id: "shibai", name: "石墨白", bg: "#F1F1EF", side: "#E9E9E6", accent: "#2B2B29" },
+  { id: "shiye", name: "石墨夜", bg: "#171717", side: "#202020", accent: "#EDEDEB" },
+  { id: "qianning", name: "浅柠", bg: "#1e2224", side: "#24282b", accent: "#9aab86" },
+  { id: "bowu", name: "薄雾", bg: "#e6e8ea", side: "#eef0f2", accent: "#7d8790" },
+  { id: "muhui", name: "暮灰", bg: "#26292d", side: "#2c3035", accent: "#a8b0b6" },
+  { id: "qiantai", name: "浅苔", bg: "#eef1ec", side: "#e6ebe4", accent: "#8aa07e" },
+  { id: "mulv", name: "暮绿", bg: "#26292d", side: "#2c3035", accent: "#c5ddb8" },
+  { id: "mufen", name: "暮粉", bg: "#26292d", side: "#2c3035", accent: "#e8c0c8" },
+  { id: "mulan", name: "暮蓝", bg: "#26292d", side: "#2c3035", accent: "#b8cce4" },
+  { id: "muxing", name: "暮杏", bg: "#26292d", side: "#2c3035", accent: "#e6cba8" },
+  { id: "muou", name: "暮藕", bg: "#26292d", side: "#2c3035", accent: "#d4c4e0" },
+  { id: "muqing", name: "暮青", bg: "#26292d", side: "#2c3035", accent: "#b7d8d2" },
+  { id: "songyan", name: "松烟", bg: "#1c201e", side: "#232826", accent: "#8ea089" },
+  { id: "mucha", name: "暮茶", bg: "#26292d", side: "#2c3035", accent: "#cbb89a" },
+  { id: "zhihui", name: "纸灰", bg: "#eceae6", side: "#e4e1db", accent: "#8d877c" },
+  { id: "yanlan", name: "烟蓝", bg: "#1d2126", side: "#24292f", accent: "#93a6b8" },
+];
+const THEME_IDS = THEMES.map((item) => item.id);
+
+function cssVar(name) {
+  return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+}
+
+function applyTheme(theme) {
+  const next = THEME_IDS.includes(theme) ? theme : "qianning";
+  document.documentElement.setAttribute("data-theme", next);
+  try { localStorage.setItem("pan.theme", next); } catch (err) {}
+  const picker = $("themePicker");
+  if (picker) {
+    picker.querySelectorAll(".theme-pick").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.theme === next);
+      btn.setAttribute("aria-selected", btn.dataset.theme === next ? "true" : "false");
+    });
+  }
+  return next;
+}
+
+function renderThemePicker() {
+  const picker = $("themePicker");
+  if (!picker || picker.childElementCount) return;
+  picker.innerHTML = THEMES.map((item) => `
+    <button type="button" class="theme-pick" role="option" data-theme="${item.id}" aria-selected="false">
+      <span class="theme-swatch" aria-hidden="true" style="background:${item.bg}">
+        <i style="background:${item.side}"></i>
+        <b style="background:${item.accent}"></b>
+      </span>
+      <span>${item.name}</span>
+    </button>
+  `).join("");
+  picker.querySelectorAll(".theme-pick").forEach((btn) => {
+    btn.onclick = () => setTheme(btn.dataset.theme);
+  });
+}
+
+async function setTheme(theme) {
+  const next = applyTheme(theme);
+  state.settings.theme = next;
+  try {
+    const data = await api("/api/settings", {
+      method: "POST",
+      body: JSON.stringify({ theme: next }),
+    });
+    applySettings(data.settings || {});
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
 const state = {
   view: "files",
   path: "/",
   filePath: "/",
   fileOffset: 0,
   fileItems: [],
+  fileHasMore: false,
   fileSelected: new Set(),
   searchOffset: 0,
   searchItems: [],
+  searchHasMore: false,
   photoGroup: "date",
   photoSize: "small",
   photoOffset: 0,
   photoItems: [],
+  photoHasMore: false,
   previewList: [],
   previewIndex: 0,
+  previewExtraKey: "",
+  previewExtraItems: [],
+  previewExtraHasMore: false,
+  previewRevealPath: "",
+  previewRevealJob: null,
+  deferredThumbItems: [],
   recycleSelected: new Set(),
   settings: {
     page_size: 100,
@@ -21,6 +113,7 @@ const state = {
     click_preview_enabled: true,
     list_mode: "list",
     browse_mode: "tree",
+    theme: "qianning",
   },
   pollTimer: null,
   scanTimer: null,
@@ -44,6 +137,7 @@ const titles = {
   photos: ["图片墙", "按拍摄时间或目录分组浏览图片。"],
   recycle: ["回收站", "查看并恢复误删文件。"],
   logs: ["操作日志", "回看登录、浏览、搜索、文件操作和增量更新记录。"],
+  apiLogs: ["接口日志", "单独查看本站接口和百度接口的请求、回包与耗时。"],
   overview: ["总览", "对照网盘配额和已索引文件，先看一级目录谁最占空间。"],
   tree: ["目录占用", "按文件夹下钻，找出真正吃容量的路径。"],
   types: ["类型分布", "按官方分类、扩展名、体积和时间看占用结构。"],
@@ -92,7 +186,13 @@ function flushClientLog() {
   }).catch(() => {});
 }
 
-window.addEventListener("pagehide", flushClientLog);
+window.addEventListener("pagehide", () => {
+  flushClientLog();
+  saveBrowseSession();
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") saveBrowseSession();
+});
 window.addEventListener("error", (ev) => {
   clientLog("js_error", { message: ev.message, source: ev.filename, line: ev.lineno, col: ev.colno });
 });
@@ -271,21 +371,21 @@ function drawTreemap(canvas, items, onClick) {
   ctx.clearRect(0, 0, cssW, cssH);
   const data = (items || []).filter((i) => i.size > 0).slice(0, 30);
   if (!data.length) {
-    ctx.fillStyle = "#93a399";
+    ctx.fillStyle = cssVar("--muted") || "#9aa3a8";
     ctx.fillText("暂无占用数据", 16, 28);
     canvas.onclick = null;
     return;
   }
   const rects = squarify(data, 0, 0, cssW, cssH);
-  const colors = ["#3f6b52", "#8a6a2b", "#3d5c73", "#6b3f4a", "#4d5a38", "#5a4a73"];
+  const colors = [1, 2, 3, 4, 5, 6].map((n) => cssVar(`--chart-${n}`)).filter(Boolean);
   rects.forEach((r, idx) => {
-    ctx.fillStyle = colors[idx % colors.length];
+    ctx.fillStyle = colors[idx % colors.length] || "#4d6b58";
     ctx.fillRect(r.x + 1, r.y + 1, Math.max(0, r.w - 2), Math.max(0, r.h - 2));
     if (r.w > 70 && r.h > 28) {
-      ctx.fillStyle = "#f4efe4";
+      ctx.fillStyle = cssVar("--chart-label") || "#f4f1ea";
       ctx.font = "12px sans-serif";
       ctx.fillText(r.name, r.x + 8, r.y + 18);
-      ctx.fillStyle = "#d7c7a1";
+      ctx.fillStyle = cssVar("--chart-sub") || "#d5cbb6";
       ctx.fillText(fmtBytes(r.size), r.x + 8, r.y + 34);
     }
   });
@@ -559,6 +659,7 @@ async function loadCurrent() {
     if (state.view === "photos") await loadPhotos(true);
     if (state.view === "recycle") await loadRecycle();
     if (state.view === "logs") await loadLogs();
+    if (state.view === "apiLogs") await loadApiLogs();
   } catch (err) {
     toast(err.message);
   }
@@ -596,8 +697,10 @@ function startScanPoll() {
 }
 
 document.querySelectorAll(".nav-btn").forEach((btn) => {
-  btn.onclick = () => { showView(btn.dataset.view); loadCurrent(); };
+  btn.onclick = () => { showView(btn.dataset.view); saveBrowseSession(); loadCurrent(); };
 });
+window.addEventListener("scroll", scheduleBrowseSessionSave, { passive: true });
+if ($("fileTree")) $("fileTree").addEventListener("scroll", scheduleBrowseSessionSave, { passive: true });
 
 $("btnSaveCfg").onclick = async () => {
   try {
@@ -775,6 +878,52 @@ function restorePhotoSize() {
   state.photoSize = ["small", "medium", "large"].includes(saved) ? saved : "small";
 }
 
+function restorePhotoGroup() {
+  const saved = localStorage.getItem("pan.photoGroup");
+  state.photoGroup = saved === "dir" ? "dir" : "date";
+}
+
+function restoreBrowsePrefs() {
+  try {
+    const saved = JSON.parse(localStorage.getItem("pan.browsePrefs") || "null");
+    if (!saved || typeof saved !== "object") return;
+    if (["list", "thumb", "large"].includes(saved.list_mode)) state.settings.list_mode = saved.list_mode;
+    if (["folder", "tree"].includes(saved.browse_mode)) state.settings.browse_mode = saved.browse_mode;
+    if (Number(saved.page_size) >= 20) state.settings.page_size = Number(saved.page_size);
+  } catch (err) {}
+}
+
+function rememberBrowsePrefs() {
+  try {
+    localStorage.setItem("pan.browsePrefs", JSON.stringify({
+      list_mode: state.settings.list_mode,
+      browse_mode: state.settings.browse_mode,
+      page_size: state.settings.page_size,
+    }));
+    localStorage.setItem("pan.photoSize", state.photoSize || "small");
+    localStorage.setItem("pan.photoGroup", state.photoGroup || "date");
+  } catch (err) {}
+}
+
+async function persistBrowseSettings() {
+  rememberBrowsePrefs();
+  try {
+    const data = await api("/api/settings", {
+      method: "POST",
+      body: JSON.stringify({
+        list_mode: state.settings.list_mode,
+        browse_mode: state.settings.browse_mode,
+        page_size: state.settings.page_size,
+        photo_group: state.photoGroup,
+        photo_size: state.photoSize,
+      }),
+    });
+    applySettings(data.settings || {});
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
 function syncPhotoSizeButtons() {
   const map = {
     btnPhotoSizeSmall: "small",
@@ -786,10 +935,16 @@ function syncPhotoSizeButtons() {
   });
 }
 
+function syncPhotoGroupButtons() {
+  if ($("btnPhotoDate")) $("btnPhotoDate").classList.toggle("active", state.photoGroup !== "dir");
+  if ($("btnPhotoDir")) $("btnPhotoDir").classList.toggle("active", state.photoGroup === "dir");
+}
+
 function applyPhotoSize(size) {
   state.photoSize = size;
   localStorage.setItem("pan.photoSize", size);
   syncPhotoSizeButtons();
+  persistBrowseSettings();
   $("photoPane").querySelectorAll(".gallery").forEach((el) => {
     el.className = photoGalleryClass();
   });
@@ -813,9 +968,117 @@ function restoreFileSort() {
   }
 }
 
+const BROWSE_SESSION_KEY = "pan.browseSession";
+const BROWSE_RESTORE_LIMIT = 2000;
+let browseSessionReady = false;
+let browseSessionTimer = 0;
+
+function normalizeBrowsePath(path) {
+  const text = String(path || "/").trim() || "/";
+  if (!text.startsWith("/")) return "/";
+  return text.replace(/\/{2,}/g, "/") || "/";
+}
+
+function browseSessionPayload() {
+  const tree = $("fileTree");
+  return {
+    view: state.view,
+    filePath: normalizeBrowsePath(state.filePath),
+    fileLoaded: state.fileItems.length || 0,
+    photoLoaded: state.photoItems.length || 0,
+    scrollX: window.scrollX || 0,
+    scrollY: window.scrollY || 0,
+    treeScrollTop: tree ? tree.scrollTop : 0,
+  };
+}
+
+function saveBrowseSession() {
+  if (!browseSessionReady) return;
+  if (state.view !== "files" && state.view !== "photos") {
+    try {
+      sessionStorage.setItem(BROWSE_SESSION_KEY, JSON.stringify({ view: state.view }));
+    } catch (err) {}
+    return;
+  }
+  try {
+    sessionStorage.setItem(BROWSE_SESSION_KEY, JSON.stringify(browseSessionPayload()));
+  } catch (err) {}
+}
+
+function readBrowseSession() {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(BROWSE_SESSION_KEY) || "null");
+    if (!saved || typeof saved !== "object") return null;
+    if (saved.view !== "files" && saved.view !== "photos") return null;
+    return saved;
+  } catch (err) {
+    return null;
+  }
+}
+
+function scheduleBrowseSessionSave() {
+  if (!browseSessionReady || browseSessionTimer) return;
+  browseSessionTimer = setTimeout(() => {
+    browseSessionTimer = 0;
+    saveBrowseSession();
+  }, 120);
+}
+
+function restoreBrowseScroll(saved) {
+  if (!saved) return;
+  const apply = () => {
+    window.scrollTo(Number(saved.scrollX) || 0, Number(saved.scrollY) || 0);
+    const tree = $("fileTree");
+    if (tree && saved.treeScrollTop != null) tree.scrollTop = Number(saved.treeScrollTop) || 0;
+  };
+  apply();
+  requestAnimationFrame(apply);
+  setTimeout(apply, 80);
+  setTimeout(apply, 240);
+}
+
+async function loadFilesUntil(count) {
+  const want = Math.max(0, Math.min(BROWSE_RESTORE_LIMIT, Number(count) || 0));
+  await loadFiles(true);
+  while (state.fileHasMore && state.fileItems.length < want) {
+    await loadFiles(false);
+  }
+}
+
+async function loadPhotosUntil(count) {
+  const want = Math.max(0, Math.min(BROWSE_RESTORE_LIMIT, Number(count) || 0));
+  await loadPhotos(true);
+  while (state.photoHasMore && state.photoItems.length < want) {
+    await loadPhotos(false);
+  }
+}
+
+async function restoreBrowseSession(saved) {
+  if (saved && saved.view === "photos") {
+    showView("photos");
+    await loadPhotosUntil(saved.photoLoaded);
+    restoreBrowseScroll(saved);
+    return;
+  }
+  state.filePath = normalizeBrowsePath(saved && saved.filePath);
+  showView("files");
+  await loadFilesUntil(saved && saved.fileLoaded);
+  if (state.settings.browse_mode === "tree") {
+    try { await expandTreeTo(state.filePath); } catch (err) {}
+  }
+  restoreBrowseScroll(saved);
+}
+
 async function boot() {
   restorePhotoSize();
+  restorePhotoGroup();
+  restoreBrowsePrefs();
   syncPhotoSizeButtons();
+  syncPhotoGroupButtons();
+  syncModeButtons();
+  if ($("pageSizeInput")) $("pageSizeInput").value = state.settings.page_size;
+  renderThemePicker();
+  applyTheme(document.documentElement.getAttribute("data-theme") || "qianning");
   const session = await api("/api/session");
   if (session.password_required && !session.ok) {
     location.replace("/");
@@ -835,13 +1098,18 @@ async function boot() {
     $("authSection").scrollIntoView({ behavior: "smooth", block: "start" });
     return;
   }
-  if (data.scan?.state === "done") {
+  if ("scrollRestoration" in history) history.scrollRestoration = "manual";
+  const saved = readBrowseSession();
+  try {
+    await restoreBrowseSession(saved);
+  } catch (err) {
+    state.filePath = "/";
     showView("files");
     await loadFiles(true);
-  } else {
-    showView("files");
-    await loadFiles(true);
+    toast(err.message);
   }
+  browseSessionReady = true;
+  saveBrowseSession();
 }
 
 boot().catch((err) => toast(err.message));
@@ -855,10 +1123,18 @@ function applySettings(auth) {
     browse_mode: auth.browse_mode || "tree",
     sync_enabled: auth.sync_enabled !== false,
     sync_interval_min: auth.sync_interval_min || 30,
+    api_log_enabled: auth.api_log_enabled !== false,
+    theme: THEME_IDS.includes(auth.theme) ? auth.theme : "qianning",
   };
+  if (auth.photo_group === "dir" || auth.photo_group === "date") state.photoGroup = auth.photo_group;
+  if (["small", "medium", "large"].includes(auth.photo_size)) state.photoSize = auth.photo_size;
   if ($("pageSizeInput")) $("pageSizeInput").value = state.settings.page_size;
+  applyTheme(state.settings.theme);
+  rememberBrowsePrefs();
   syncPreviewToggles();
   syncModeButtons();
+  syncPhotoSizeButtons();
+  syncPhotoGroupButtons();
 }
 
 function syncModeButtons() {
@@ -936,12 +1212,16 @@ function isImageItem(item) {
   return Number(item.category || 0) === 3;
 }
 
+function isVideoItem(item) {
+  return fileKind(item) === "video";
+}
+
 function fileKind(item) {
   if (item.isdir) return "folder";
   const ext = itemExt(item);
   const cat = Number(item.category || 0);
   if (isImageItem(item)) return "image";
-  if (cat === 1 || ["mp4", "mkv", "mov", "avi", "wmv", "flv", "webm", "ts", "m4v", "3gp"].includes(ext)) return "video";
+  if (cat === 1 || ["mp4", "mkv", "mov", "avi", "wmv", "flv", "f4v", "webm", "ts", "mts", "m2ts", "m4v", "3gp", "insv", "lrv"].includes(ext)) return "video";
   if (cat === 2 || ["mp3", "flac", "wav", "aac", "m4a", "ogg", "wma"].includes(ext)) return "audio";
   if (["zip", "rar", "7z", "tar", "gz", "bz2", "xz", "tgz"].includes(ext)) return "archive";
   if (cat === 4 || ["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "csv", "json", "log"].includes(ext)) return "doc";
@@ -975,8 +1255,30 @@ let thumbAbort = null;
 let thumbPrefetchAbort = null;
 let visibleThumbFill = Promise.resolve();
 
+const THUMB_SIZE_ORDER = ["url1", "url2", "url3"];
+
 function thumbCacheKey(fsId, size) {
   return `${fsId}:${size}`;
+}
+
+function cachedThumbHit(fsId, wanted) {
+  const exact = thumbBlobCache.get(thumbCacheKey(String(fsId), wanted));
+  if (exact) return { url: exact, exact: true, larger: false };
+  const idx = THUMB_SIZE_ORDER.indexOf(wanted);
+  for (let i = THUMB_SIZE_ORDER.length - 1; i > idx; i -= 1) {
+    const url = thumbBlobCache.get(thumbCacheKey(String(fsId), THUMB_SIZE_ORDER[i]));
+    if (url) return { url, exact: false, larger: true };
+  }
+  for (let i = idx - 1; i >= 0; i -= 1) {
+    const url = thumbBlobCache.get(thumbCacheKey(String(fsId), THUMB_SIZE_ORDER[i]));
+    if (url) return { url, exact: false, larger: false };
+  }
+  return null;
+}
+
+function thumbSatisfied(fsId, size) {
+  const hit = cachedThumbHit(fsId, size);
+  return !!(hit && (hit.exact || hit.larger));
 }
 
 function thumbSize() {
@@ -985,7 +1287,9 @@ function thumbSize() {
     if (state.photoSize === "medium") return "url2";
     return "url1";
   }
-  return state.settings.list_mode === "large" ? "url3" : "url1";
+  if (state.settings.list_mode === "large") return "url3";
+  if (state.settings.list_mode === "thumb") return "url2";
+  return "url1";
 }
 
 function photoGalleryClass() {
@@ -1010,10 +1314,41 @@ function resetThumbLoads() {
   thumbJobs.clear();
 }
 
+function thumbImg(el) {
+  if (!el) return null;
+  return el.tagName === "IMG" ? el : el.querySelector("img");
+}
+
+function thumbImgSrc(img) {
+  return img ? (img.getAttribute("src") || img.src || "") : "";
+}
+
+function setThumbImg(el, url) {
+  if (el.tagName === "IMG") {
+    el.src = url;
+    return;
+  }
+  let img = el.querySelector("img");
+  if (!img) {
+    el.innerHTML = "";
+    img = document.createElement("img");
+    img.alt = "";
+    el.appendChild(img);
+  }
+  if (thumbImgSrc(img) !== url) img.src = url;
+}
+
 function paintThumb(el, url) {
   if (!el || !el.isConnected || !url) return;
-  if (el.tagName === "IMG") el.src = url;
-  else el.innerHTML = `<img src="${url}" alt="" />`;
+  const current = thumbImg(el);
+  if (current && thumbImgSrc(current) === url) return;
+  const token = String((Number(el.dataset.thumbPaint || "0") + 1));
+  el.dataset.thumbPaint = token;
+  const apply = () => {
+    if (!el.isConnected || el.dataset.thumbPaint !== token) return;
+    setThumbImg(el, url);
+  };
+  loadImage(url).then(apply).catch(() => {});
 }
 
 function thumbCellsById() {
@@ -1081,15 +1416,15 @@ function thumbIds(items) {
 
 function paintCachedThumbs(ids, size) {
   ids.forEach((fsId) => {
-    const cached = thumbBlobCache.get(thumbCacheKey(String(fsId), size));
-    if (cached) paintThumbId(fsId, cached);
+    const hit = cachedThumbHit(fsId, size);
+    if (hit) paintThumbId(fsId, hit.url);
   });
 }
 
 async function fetchThumbBatch(ids, size, signal, alive) {
   const missing = ids.filter((fsId) => {
     const key = thumbCacheKey(String(fsId), size);
-    return !thumbBlobCache.has(key) && !thumbJobs.has(key);
+    return !thumbSatisfied(fsId, size) && !thumbJobs.has(key);
   });
   if (!missing.length) {
     const pending = ids.map((fsId) => thumbJobs.get(thumbCacheKey(String(fsId), size))).filter(Boolean);
@@ -1123,6 +1458,10 @@ async function fetchThumbBatch(ids, size, signal, alive) {
 
 async function prefetchThumbs(items) {
   if (!state.settings.list_preview_enabled) return;
+  if (previewIsOpen()) {
+    state.deferredThumbItems = (state.deferredThumbItems || []).concat(items || []);
+    return;
+  }
   const ids = thumbIds(items);
   if (!ids.length) return;
   const token = state.thumbToken;
@@ -1156,16 +1495,35 @@ async function fillThumbsNow(items) {
   }
 }
 
+function previewIsOpen() {
+  return $("previewMask") && !$("previewMask").classList.contains("hidden");
+}
+
 function fillThumbs(items) {
+  if (previewIsOpen()) {
+    state.deferredThumbItems = (state.deferredThumbItems || []).concat(items || []);
+    return Promise.resolve();
+  }
   const run = fillThumbsNow(items);
   visibleThumbFill = Promise.resolve(run).catch(() => {});
   return run;
 }
 
+function flushDeferredThumbs() {
+  const items = state.deferredThumbItems || [];
+  state.deferredThumbItems = [];
+  if (items.length) fillThumbs(items);
+}
+
 function itemActions(item) {
-  const locate = `<button data-locate="${escapeHtml(item.path)}">定位</button>`;
+  const path = escapeHtml(item.path);
   const download = item.isdir ? "" : `<a href="${downloadHref(item)}">下载</a>`;
-  return `<a href="${item.official_url}" target="_blank" rel="noreferrer">官方</a> ${download} ${locate}`;
+  return `<span class="file-actions"><a href="${item.official_url}" target="_blank" rel="noreferrer">官方</a>${download}<button type="button" data-locate="${path}">定位</button><button type="button" data-copy-path="${path}">复制路径</button><button type="button" data-move="${path}">移动</button><button type="button" data-rename="${path}">重命名</button></span>`;
+}
+
+function hasTextSelection() {
+  const sel = window.getSelection && window.getSelection();
+  return !!(sel && !sel.isCollapsed && String(sel).trim());
 }
 
 function sortMark(key) {
@@ -1232,6 +1590,7 @@ function bindFileItems(pane, paneId) {
   pane.querySelectorAll("tr[data-path], .gallery-card").forEach((el) => {
     el.onclick = (ev) => {
       if (ev.target.closest("a[target=_blank], a[href^='/api/download'], input, button")) return;
+      if (hasTextSelection()) return;
       ev.preventDefault();
       const card = el.closest("[data-path]") || el;
       openEntry({
@@ -1269,7 +1628,32 @@ function bindFileItems(pane, paneId) {
       locateInTree(btn.dataset.locate);
     };
   });
+  bindItemOps(pane);
   bindFileSort(pane, paneId);
+}
+
+function bindItemOps(root) {
+  root.querySelectorAll("[data-copy-path]").forEach((btn) => {
+    btn.onclick = (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      copyPaths([btn.dataset.copyPath]);
+    };
+  });
+  root.querySelectorAll("[data-move]").forEach((btn) => {
+    btn.onclick = (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      movePaths([btn.dataset.move]);
+    };
+  });
+  root.querySelectorAll("[data-rename]").forEach((btn) => {
+    btn.onclick = (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      renamePaths([btn.dataset.rename]);
+    };
+  });
 }
 
 function renderFileItems(items, paneId, options = {}) {
@@ -1322,24 +1706,218 @@ function openEntry(item) {
   openPreview(full);
 }
 
+function previewLoadedPool() {
+  return state.view === "search" ? state.searchItems : state.view === "photos" ? state.photoItems : state.fileItems;
+}
+
+function previewListKey() {
+  if (state.view === "photos") return prefetchKey(["photos", state.photoGroup]);
+  if (state.view === "search") return prefetchKey(["search", $("advQ")?.value || "", $("advMode")?.value || "", $("advPath")?.value || "", $("advExt")?.value || "", $("advSort")?.value || ""]);
+  return prefetchKey(["files", state.filePath, state.fileSort || "name", state.fileOrder || "asc"]);
+}
+
+function previewLoadedHasMore() {
+  if (state.view === "photos") return !!state.photoHasMore;
+  if (state.view === "search") return !!state.searchHasMore;
+  return !!state.fileHasMore;
+}
+
+function resetPreviewExtra() {
+  state.previewExtraKey = previewListKey();
+  state.previewExtraItems = [];
+  state.previewExtraHasMore = previewLoadedHasMore();
+}
+
+function previewExtraUnique() {
+  const loaded = new Set(previewLoadedPool().map((item) => item.path));
+  return (state.previewExtraItems || []).filter((item) => item && item.path && !loaded.has(item.path));
+}
+
+function previewHasMore() {
+  if (state.previewExtraKey !== previewListKey()) return previewLoadedHasMore();
+  if (state.previewExtraItems.length) return !!state.previewExtraHasMore;
+  return previewLoadedHasMore();
+}
+
 function previewSiblings(item) {
-  const pool = (state.view === "search" ? state.searchItems : state.view === "photos" ? state.photoItems : state.fileItems)
-    .filter((x) => !x.isdir);
+  const key = previewListKey();
+  if (state.previewExtraKey !== key) resetPreviewExtra();
+  const seen = new Set();
+  const pool = [];
+  [...previewLoadedPool(), ...previewExtraUnique()].forEach((entry) => {
+    if (!entry || entry.isdir || seen.has(entry.path)) return;
+    seen.add(entry.path);
+    pool.push(entry);
+  });
   state.previewList = pool.length ? pool : [item];
   state.previewIndex = Math.max(0, state.previewList.findIndex((x) => x.path === item.path));
 }
 
-function closePreview() {
-  const body = $("previewBody");
-  body.querySelectorAll("video, audio").forEach((el) => {
-    el.pause();
-    el.removeAttribute("src");
-    el.load();
+function previewImagesAfterCurrent() {
+  let count = 0;
+  for (let i = state.previewIndex + 1; i < state.previewList.length; i += 1) {
+    if (isImageItem(state.previewList[i])) count += 1;
+  }
+  return count;
+}
+
+function previewRemainAfterCurrent(item) {
+  if (isImageItem(item)) return previewImagesAfterCurrent();
+  return Math.max(0, state.previewList.length - 1 - state.previewIndex);
+}
+
+let previewExtraPageJob = null;
+
+async function previewPageData(bucket, key, loader) {
+  const current = state.prefetch[bucket];
+  if (current && current.key === key) {
+    if (current.data) return current.data;
+    try {
+      return await current.promise;
+    } catch {
+      return loader();
+    }
+  }
+  return startPrefetch(bucket, key, loader);
+}
+
+async function fetchPreviewExtraPageNow() {
+  const limit = pageLimit();
+  if (state.view === "photos") {
+    const offset = state.photoOffset + previewExtraUnique().length;
+    const key = prefetchKey([state.photoGroup, offset, limit]);
+    const data = await previewPageData("photos", key, () => api(photoUrl(offset, limit)));
+    state.previewExtraItems = previewExtraUnique().concat(data.items || []);
+    state.previewExtraHasMore = !!data.has_more;
+    return (data.items || []).length;
+  }
+  if (state.view === "search") {
+    const offset = state.searchOffset + previewExtraUnique().length;
+    const params = searchParams(offset, limit);
+    const key = prefetchKey([params.toString()]);
+    const data = await previewPageData("search", key, () => api(`/api/search/advanced?${params.toString()}`));
+    state.previewExtraItems = previewExtraUnique().concat(data.items || []);
+    state.previewExtraHasMore = !!data.has_more;
+    return (data.items || []).length;
+  }
+  const sort = state.fileSort || "name";
+  const order = state.fileOrder || "asc";
+  const offset = state.fileOffset + previewExtraUnique().length;
+  const key = prefetchKey([state.filePath, offset, limit, sort, order, ""]);
+  const data = await previewPageData("files", key, () => api(browseUrl(state.filePath, offset, limit, sort, order, "")));
+  state.previewExtraItems = previewExtraUnique().concat(data.items || []);
+  state.previewExtraHasMore = !!data.has_more;
+  return (data.items || []).length;
+}
+
+async function fetchPreviewExtraPage() {
+  if (previewExtraPageJob) return previewExtraPageJob;
+  previewExtraPageJob = fetchPreviewExtraPageNow().finally(() => {
+    previewExtraPageJob = null;
   });
+  return previewExtraPageJob;
+}
+
+async function ensurePreviewLookahead(item) {
+  if (!item) return;
+  const path = item.path;
+  const token = state.previewToken;
+  const key = previewListKey();
+  if (state.previewExtraKey !== key) resetPreviewExtra();
+  let guard = 0;
+  while (guard < 8) {
+    guard += 1;
+    if (token !== state.previewToken) return;
+    previewSiblings(item);
+    if (previewRemainAfterCurrent(item) >= PREVIEW_PREFETCH_RADIUS) break;
+    if (!previewHasMore()) break;
+    const added = await fetchPreviewExtraPage().catch(() => 0);
+    if (token !== state.previewToken) return;
+    if (!added) break;
+  }
+  if (token !== state.previewToken) return;
+  const current = state.previewList[state.previewIndex];
+  if (!current || current.path !== path) return;
+  previewSiblings(item);
+  if ($("previewTitle") && !$("previewMask").classList.contains("hidden")) {
+    $("previewTitle").textContent = `${item.name || item.path}  (${state.previewIndex + 1}/${state.previewList.length})`;
+  }
+  syncPreviewNav(item);
+}
+
+function previewItemLoaded(path) {
+  return previewLoadedPool().some((item) => item && item.path === path);
+}
+
+function previewListPane() {
+  if (state.view === "photos") return $("photoPane");
+  if (state.view === "search") return $("searchPane");
+  return $("filePane");
+}
+
+function scrollListToPreviewPath(path) {
+  const pane = previewListPane();
+  if (!pane || !path) return;
+  const el = [...pane.querySelectorAll("[data-path]")].find((node) => node.dataset.path === path);
+  if (el) el.scrollIntoView({ block: "center" });
+}
+
+async function loadMoreCurrentView() {
+  if (state.view === "photos") {
+    if (!state.photoHasMore) return;
+    await loadPhotos(false);
+    return;
+  }
+  if (state.view === "search") {
+    if (!state.searchHasMore) return;
+    await runSearch(false);
+    return;
+  }
+  if (!state.fileHasMore) return;
+  await loadFiles(false);
+}
+
+async function revealPreviewItemInList(item) {
+  if (!item || !item.path) return;
+  if (previewItemLoaded(item.path)) return;
+  const previous = state.previewRevealJob || Promise.resolve();
+  const job = previous.catch(() => {}).then(async () => {
+    let guard = 0;
+    while (guard < 8 && !previewItemLoaded(item.path) && previewLoadedHasMore()) {
+      guard += 1;
+      await loadMoreCurrentView();
+    }
+  });
+  state.previewRevealPath = item.path;
+  state.previewRevealJob = job;
+  try {
+    await job;
+  } finally {
+    if (state.previewRevealJob === job) {
+      state.previewRevealJob = null;
+      state.previewRevealPath = "";
+    }
+  }
+}
+
+function closePreview() {
+  const viewed = state.previewList[state.previewIndex];
+  const body = $("previewBody");
+  stashPreviewVideos();
+  releaseWarmVideos();
   body.innerHTML = "";
+  body.classList.remove("preview-image");
   if ($("previewMeta")) $("previewMeta").innerHTML = "";
   resetPreviewView();
+  hidePreviewNav();
+  stopPreviewPrefetch();
   $("previewMask").classList.add("hidden");
+  flushDeferredThumbs();
+  if (viewed && viewed.path) {
+    revealPreviewItemInList(viewed)
+      .then(() => scrollListToPreviewPath(viewed.path))
+      .catch(() => {});
+  }
 }
 
 function previewPlaceholder(text) {
@@ -1457,19 +2035,436 @@ function browserCanPlayLivp() {
   );
 }
 
-async function loadPreviewStill(fsId) {
-  const sizes = ["preview", "url3", "url2", "url1"];
-  let lastError = new Error("图片加载失败");
-  for (const size of sizes) {
-    const src = `/api/preview/thumb?fs_id=${fsId}&size=${size}&priority=1`;
-    try {
-      await loadImage(src);
-      return src;
-    } catch (err) {
-      lastError = err;
+const PREVIEW_IMAGE_CACHE_LIMIT = 12;
+const PREVIEW_PREFETCH_RADIUS = 2;
+const VIDEO_HEAD_BYTES = 2 * 1024 * 1024;
+const previewImageCache = new Map();
+const previewVideoHeadCache = new Set();
+const previewVideoHeadJobs = new Map();
+const previewFetchControllers = new Map();
+const previewWarmVideos = new Map();
+let previewPrefetchToken = 0;
+let previewCurrentReady = Promise.resolve();
+
+function previewWarmHost() {
+  let host = document.getElementById("previewWarmHost");
+  if (!host) {
+    host = document.createElement("div");
+    host.id = "previewWarmHost";
+    host.setAttribute("aria-hidden", "true");
+    document.body.appendChild(host);
+  }
+  return host;
+}
+
+function stashPreviewVideos() {
+  const host = previewWarmHost();
+  $("previewBody").querySelectorAll("video").forEach((video) => {
+    video.pause();
+    video.muted = true;
+    host.appendChild(video);
+  });
+  $("previewBody").querySelectorAll("audio").forEach((el) => {
+    el.pause();
+    el.removeAttribute("src");
+    el.load();
+  });
+}
+
+function releaseWarmVideos(keep = new Set()) {
+  for (const [fsId, entry] of [...previewWarmVideos.entries()]) {
+    if (keep.has(fsId)) continue;
+    entry.video.pause();
+    entry.video.removeAttribute("src");
+    entry.video.removeAttribute("poster");
+    entry.video.load();
+    entry.video.remove();
+    previewWarmVideos.delete(fsId);
+  }
+}
+
+function warmPreviewVideo(item) {
+  const fsId = String(item.fs_id);
+  const existing = previewWarmVideos.get(fsId);
+  if (existing) return existing;
+  const video = document.createElement("video");
+  video.className = "preview-media";
+  video.preload = "auto";
+  video.playsInline = true;
+  video.setAttribute("playsinline", "");
+  video.muted = true;
+  video.controls = true;
+  video.poster = `/api/preview/thumb?fs_id=${item.fs_id}&size=preview&priority=1`;
+  video.src = `/api/preview/file?fs_id=${item.fs_id}`;
+  const entry = { video, ready: null };
+  entry.ready = new Promise((resolve) => {
+    const finish = (ok) => {
+      video.pause();
+      if (ok && video.parentElement && video.parentElement.id === "previewWarmHost") {
+        video.preload = "none";
+      }
+      resolve(ok);
+    };
+    video.addEventListener("loadeddata", () => finish(true), { once: true });
+    video.addEventListener("error", () => finish(false), { once: true });
+  });
+  previewWarmVideos.set(fsId, entry);
+  previewWarmHost().appendChild(video);
+  video.load();
+  return entry;
+}
+
+function mountPreviewVideo(item, token) {
+  const body = $("previewBody");
+  const entry = warmPreviewVideo(item);
+  const show = () => {
+    if (token !== state.previewToken) return;
+    body.innerHTML = "";
+    entry.video.muted = false;
+    entry.video.controls = true;
+    entry.video.preload = "auto";
+    body.appendChild(entry.video);
+  };
+  if (entry.video.readyState >= 2) {
+    show();
+    return;
+  }
+  body.innerHTML = previewPlaceholder("正在加载视频…");
+  if (entry.video.poster) {
+    const poster = document.createElement("img");
+    poster.className = "preview-media preview-video-poster";
+    poster.alt = "";
+    poster.src = entry.video.poster;
+    const stage = document.createElement("div");
+    stage.className = "preview-stage";
+    stage.appendChild(poster);
+    body.innerHTML = "";
+    body.appendChild(stage);
+  }
+  entry.ready.then((ok) => {
+    if (token !== state.previewToken) return;
+    if (!ok) {
+      body.innerHTML = `<p class="muted">预览加载失败，可下载或打开官方页面。</p>`;
+      return;
+    }
+    show();
+  });
+}
+
+function previewCacheEntry(fsId) {
+  const key = String(fsId);
+  let entry = previewImageCache.get(key);
+  if (!entry) {
+    entry = { stillUrl: "", originalUrl: "", stillJob: null, originalJob: null, touched: Date.now() };
+    previewImageCache.set(key, entry);
+  }
+  entry.touched = Date.now();
+  return entry;
+}
+
+function previewWalkIndex(delta, steps) {
+  const list = state.previewList;
+  const n = list.length;
+  if (!n) return -1;
+  if (!steps) return state.previewIndex;
+  const current = list[state.previewIndex];
+  const imageOnly = !!(current && isImageItem(current));
+  let idx = state.previewIndex;
+  let found = 0;
+  for (let step = 1; step < n + steps; step += 1) {
+    idx += delta;
+    if (idx >= n) {
+      if (imageOnly && previewHasMore()) return state.previewIndex;
+      idx = 0;
+    } else if (idx < 0) {
+      idx = n - 1;
+    }
+    if (idx === state.previewIndex) break;
+    if (!imageOnly || isImageItem(list[idx])) {
+      found += 1;
+      if (found >= steps) return idx;
     }
   }
-  throw lastError;
+  return state.previewIndex;
+}
+
+function previewNeighborIndex(delta) {
+  return previewWalkIndex(delta, 1);
+}
+
+function previewNeighborItems(radius = PREVIEW_PREFETCH_RADIUS) {
+  const items = [];
+  const seen = new Set();
+  for (let dist = 1; dist <= radius; dist += 1) {
+    [1, -1].forEach((delta) => {
+      const idx = previewWalkIndex(delta, dist);
+      if (idx < 0 || idx === state.previewIndex) return;
+      const item = state.previewList[idx];
+      if (!item) return;
+      const key = item.path || String(item.fs_id || "");
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      items.push(item);
+    });
+  }
+  return items;
+}
+
+function previewKeepIds() {
+  const ids = new Set();
+  const current = state.previewList[state.previewIndex];
+  if (current && current.fs_id) ids.add(String(current.fs_id));
+  previewNeighborItems().forEach((item) => {
+    if (item && item.fs_id) ids.add(String(item.fs_id));
+  });
+  return ids;
+}
+
+function displayedPreviewSrc() {
+  const img = previewImage();
+  return img && img.src ? img.src : "";
+}
+
+function revokePreviewUrl(url) {
+  if (url && url.startsWith("blob:")) URL.revokeObjectURL(url);
+}
+
+function evictPreviewImageCache() {
+  const keep = previewKeepIds();
+  const shown = displayedPreviewSrc();
+  const extras = [...previewImageCache.entries()]
+    .filter(([fsId]) => !keep.has(fsId))
+    .sort((a, b) => a[1].touched - b[1].touched);
+  while (previewImageCache.size > PREVIEW_IMAGE_CACHE_LIMIT && extras.length) {
+    const [fsId, entry] = extras.shift();
+    if (entry.stillUrl === shown || entry.originalUrl === shown) continue;
+    revokePreviewUrl(entry.stillUrl);
+    revokePreviewUrl(entry.originalUrl);
+    previewImageCache.delete(fsId);
+  }
+}
+
+function abortPreviewFetchesExcept(keep) {
+  for (const [fsId, ctrl] of [...previewFetchControllers.entries()]) {
+    if (keep.has(fsId)) continue;
+    ctrl.abort();
+    previewFetchControllers.delete(fsId);
+    const entry = previewImageCache.get(fsId);
+    if (entry) {
+      entry.stillJob = null;
+      entry.originalJob = null;
+    }
+  }
+}
+
+function stopPreviewPrefetch() {
+  previewPrefetchToken += 1;
+  abortPreviewFetchesExcept(new Set());
+}
+
+function hidePreviewNav() {
+  ["btnPrevPreviewSide", "btnNextPreviewSide"].forEach((id) => {
+    if ($(id)) $(id).classList.add("hidden");
+  });
+}
+
+function previewImageCount() {
+  return state.previewList.filter((item) => isImageItem(item)).length;
+}
+
+function previewNavCount(item) {
+  if (item && isImageItem(item)) return previewImageCount();
+  return state.previewList.length;
+}
+
+function syncPreviewNav(item) {
+  const show = !!(
+    item
+    && (isImageItem(item) || isVideoItem(item))
+    && state.settings.click_preview_enabled
+    && previewNavCount(item) > 1
+    && !$("previewMask").classList.contains("hidden")
+  );
+  ["btnPrevPreviewSide", "btnNextPreviewSide"].forEach((id) => {
+    if ($(id)) $(id).classList.toggle("hidden", !show);
+  });
+}
+
+async function stepPreview(delta) {
+  if ($("previewMask").classList.contains("hidden") || !state.previewList.length) return;
+  const current = state.previewList[state.previewIndex];
+  if (delta > 0) {
+    const ready = previewNeighborIndex(1);
+    if (ready < 0 || ready === state.previewIndex) await ensurePreviewLookahead(current);
+    else ensurePreviewLookahead(current).catch(() => {});
+  }
+  if ($("previewMask").classList.contains("hidden") || !state.previewList.length) return;
+  const next = previewNeighborIndex(delta);
+  if (next < 0 || next === state.previewIndex) return;
+  const item = state.previewList[next];
+  clientLog("preview_nav", {
+    direction: delta < 0 ? "prev" : "next",
+    path: item.path || "",
+    fs_id: item.fs_id || 0,
+  });
+  openPreview(item);
+}
+
+async function fetchImageBlobUrl(src, signal) {
+  const resp = await fetch(src, { signal, credentials: "same-origin" });
+  if (resp.status === 401) {
+    location.replace("/");
+    throw new Error("需要访问密码");
+  }
+  if (!resp.ok) throw new Error("图片加载失败");
+  const blob = await resp.blob();
+  if (!blob.size) throw new Error("图片加载失败");
+  const url = URL.createObjectURL(blob);
+  try {
+    await loadImage(url);
+    return url;
+  } catch (err) {
+    URL.revokeObjectURL(url);
+    throw err;
+  }
+}
+
+function previewFetchSignal(fsId) {
+  const key = String(fsId);
+  const current = previewFetchControllers.get(key);
+  if (current && !current.signal.aborted) return current.signal;
+  const ctrl = new AbortController();
+  previewFetchControllers.set(key, ctrl);
+  return ctrl.signal;
+}
+
+function ensurePreviewStill(item, { prefetch = false } = {}) {
+  const fsId = String(item.fs_id);
+  const entry = previewCacheEntry(fsId);
+  if (entry.stillUrl) return Promise.resolve(entry.stillUrl);
+  if (entry.stillJob) return entry.stillJob;
+  const job = (async () => {
+    const sizes = ["preview", "url3", "url2", "url1"];
+    let lastError = new Error("图片加载失败");
+    const signal = previewFetchSignal(fsId);
+    for (const size of sizes) {
+      const src = `/api/preview/thumb?fs_id=${item.fs_id}&size=${size}&priority=1`;
+      try {
+        const url = await fetchImageBlobUrl(src, signal);
+        entry.stillUrl = url;
+        evictPreviewImageCache();
+        return url;
+      } catch (err) {
+        if (err.name === "AbortError") throw err;
+        lastError = err;
+      }
+    }
+    throw lastError;
+  })();
+  entry.stillJob = job;
+  job.finally(() => {
+    if (entry.stillJob === job) entry.stillJob = null;
+  });
+  return job;
+}
+
+async function ensurePreviewVideoHead(item) {
+  const fsId = String(item.fs_id);
+  if (previewVideoHeadCache.has(fsId)) return;
+  if (previewVideoHeadJobs.has(fsId)) return previewVideoHeadJobs.get(fsId);
+  const job = (async () => {
+    const resp = await fetch(`/api/preview/file?fs_id=${item.fs_id}&prefetch=1`, {
+      headers: { Range: `bytes=0-${VIDEO_HEAD_BYTES - 1}` },
+      credentials: "same-origin",
+      signal: previewFetchSignal(fsId),
+    });
+    if (resp.status === 401) {
+      location.replace("/");
+      throw new Error("需要访问密码");
+    }
+    if (!resp.ok && resp.status !== 206) throw new Error("视频预读失败");
+    await resp.arrayBuffer();
+    const tail = await fetch(`/api/preview/file?fs_id=${item.fs_id}&prefetch=1`, {
+      headers: { Range: `bytes=-${VIDEO_HEAD_BYTES}` },
+      credentials: "same-origin",
+      signal: previewFetchSignal(fsId),
+    });
+    if (tail.status === 401) {
+      location.replace("/");
+      throw new Error("需要访问密码");
+    }
+    if (!tail.ok && tail.status !== 206) throw new Error("视频预读失败");
+    await tail.arrayBuffer();
+    previewVideoHeadCache.add(fsId);
+    if (previewVideoHeadCache.size > PREVIEW_IMAGE_CACHE_LIMIT) {
+      const oldest = previewVideoHeadCache.values().next().value;
+      previewVideoHeadCache.delete(oldest);
+    }
+  })();
+  previewVideoHeadJobs.set(fsId, job);
+  try {
+    await job;
+  } finally {
+    if (previewVideoHeadJobs.get(fsId) === job) previewVideoHeadJobs.delete(fsId);
+  }
+}
+
+function ensurePreviewOriginal(item, { prefetch = false } = {}) {
+  const fsId = String(item.fs_id);
+  const entry = previewCacheEntry(fsId);
+  if (entry.originalUrl) return Promise.resolve(entry.originalUrl);
+  if (entry.originalJob) return entry.originalJob;
+  const job = (async () => {
+    const src = `/api/preview/file?fs_id=${item.fs_id}${prefetch ? "&prefetch=1" : ""}`;
+    const url = await fetchImageBlobUrl(src, previewFetchSignal(fsId));
+    entry.originalUrl = url;
+    evictPreviewImageCache();
+    return url;
+  })();
+  entry.originalJob = job;
+  job.finally(() => {
+    if (entry.originalJob === job) entry.originalJob = null;
+  });
+  return job;
+}
+
+async function prefetchPreviewNeighbors(token) {
+  const current = state.previewList[state.previewIndex];
+  await ensurePreviewLookahead(current);
+  if (token !== previewPrefetchToken || $("previewMask").classList.contains("hidden")) return;
+  const neighbors = previewNeighborItems().filter((item) => item.fs_id && (isImageItem(item) || isVideoItem(item)));
+  if (!neighbors.length) return;
+  abortPreviewFetchesExcept(previewKeepIds());
+  releaseWarmVideos(previewKeepIds());
+  clientLog("preview_prefetch", {
+    radius: PREVIEW_PREFETCH_RADIUS,
+    items: neighbors.map((item) => ({ fs_id: item.fs_id, path: item.path || "", kind: isVideoItem(item) ? "video" : "image" })),
+  });
+  await Promise.all(neighbors.map((item) => (
+    isVideoItem(item)
+      ? ensurePreviewVideoHead(item).catch(() => {})
+      : ensurePreviewStill(item, { prefetch: true }).catch(() => {})
+  )));
+  if (token !== previewPrefetchToken || $("previewMask").classList.contains("hidden")) return;
+  for (const item of neighbors) {
+    if (token !== previewPrefetchToken || $("previewMask").classList.contains("hidden")) return;
+    if (!isVideoItem(item)) continue;
+    await warmPreviewVideo(item).ready;
+  }
+  if (token !== previewPrefetchToken || $("previewMask").classList.contains("hidden")) return;
+  await previewCurrentReady.catch(() => {});
+  if (token !== previewPrefetchToken || $("previewMask").classList.contains("hidden")) return;
+  for (const item of neighbors) {
+    if (token !== previewPrefetchToken || $("previewMask").classList.contains("hidden")) return;
+    if (!isImageItem(item) || previewStillOnly(item)) continue;
+    await ensurePreviewOriginal(item, { prefetch: true }).catch(() => {});
+  }
+}
+
+function schedulePreviewNeighborPrefetch() {
+  const token = previewPrefetchToken + 1;
+  previewPrefetchToken = token;
+  prefetchPreviewNeighbors(token).catch(() => {});
 }
 
 function fillPreviewMeta(item) {
@@ -1486,11 +2481,15 @@ function fillPreviewMeta(item) {
 function openImagePreview(item, token) {
   const body = $("previewBody");
   const stillOnly = previewStillOnly(item);
-  const originalSrc = `/api/preview/file?fs_id=${item.fs_id}`;
   const liveBtn = itemExt(item) === "livp" && browserCanPlayLivp() ? `<p><button type="button" id="btnPlayLive">播放实况</button></p>` : "";
   const note = stillOnly ? `<p class="muted">当前格式会显示可浏览的静态图，原文件仍可下载。</p>` : "";
   resetPreviewView();
-  body.innerHTML = `${note}${liveBtn}${previewPlaceholder("正在加载图片…")}<div class="preview-stage"><img class="preview-media hidden" alt="${escapeHtml(item.name || "")}" draggable="false" /></div>`;
+  body.classList.add("preview-image");
+  const cached = previewCacheEntry(item.fs_id);
+  const instantSrc = (!stillOnly && cached.originalUrl) || cached.stillUrl || "";
+  body.innerHTML = instantSrc
+    ? `${note}${liveBtn}<div class="preview-stage"><img class="preview-media" alt="${escapeHtml(item.name || "")}" draggable="false" src="${instantSrc}" /></div>`
+    : `${note}${liveBtn}<div class="preview-stage">${previewPlaceholder("正在加载图片…")}<img class="preview-media hidden" alt="${escapeHtml(item.name || "")}" draggable="false" /></div>`;
   const img = body.querySelector("img");
   let shownOriginal = false;
   let thumbReady = false;
@@ -1504,42 +2503,67 @@ function openImagePreview(item, token) {
     }
   };
 
-  loadPreviewStill(item.fs_id).then((thumbSrc) => {
-    if (token !== state.previewToken || shownOriginal) return;
+  if (!stillOnly && cached.originalUrl) {
+    shownOriginal = true;
+    showPreviewImage(img, cached.originalUrl);
+    enablePreviewZoom();
+    previewCurrentReady = Promise.resolve();
+    schedulePreviewNeighborPrefetch();
+  } else if (cached.stillUrl) {
     thumbReady = true;
-    showPreviewImage(img, thumbSrc);
+    showPreviewImage(img, cached.stillUrl);
     if (stillOnly) enablePreviewZoom();
-  }).catch(() => {
-    if (token !== state.previewToken || shownOriginal) return;
-    thumbFailed = true;
-    if (stillOnly) {
-      loadImage(originalSrc).then(() => {
-        if (token !== state.previewToken) return;
-        shownOriginal = true;
-        showPreviewImage(img, originalSrc);
-        enablePreviewZoom();
-      }).catch(() => {
-        originalFailed = true;
-        failIfNeeded();
-      });
-      return;
-    }
-    failIfNeeded();
-  });
+  }
+
+  if (!( !stillOnly && cached.originalUrl )) {
+    ensurePreviewStill(item).then((thumbSrc) => {
+      if (token !== state.previewToken || shownOriginal) return;
+      thumbReady = true;
+      showPreviewImage(img, thumbSrc);
+      if (stillOnly) enablePreviewZoom();
+    }).catch((err) => {
+      if (err && err.name === "AbortError") return;
+      if (token !== state.previewToken || shownOriginal) return;
+      thumbFailed = true;
+      if (stillOnly) {
+        ensurePreviewOriginal(item).then((blobSrc) => {
+          if (token !== state.previewToken) return;
+          shownOriginal = true;
+          showPreviewImage(img, blobSrc);
+          enablePreviewZoom();
+        }).catch(() => {
+          originalFailed = true;
+          failIfNeeded();
+        });
+        return;
+      }
+      failIfNeeded();
+    });
+  }
 
   const playBtn = $("btnPlayLive");
   if (playBtn) {
     playBtn.onclick = () => playLivpMotion(item, token);
   }
 
-  if (stillOnly) return;
+  if (stillOnly) {
+    previewCurrentReady = cached.stillUrl
+      ? Promise.resolve()
+      : ensurePreviewStill(item).catch(() => {});
+    schedulePreviewNeighborPrefetch();
+    return;
+  }
 
-  loadImage(originalSrc).then(() => {
-    if (token !== state.previewToken) return;
+  if (cached.originalUrl) return;
+
+  previewCurrentReady = ensurePreviewOriginal(item).then((blobSrc) => {
+    if (token !== state.previewToken) return blobSrc;
     shownOriginal = true;
-    showPreviewImage(img, originalSrc);
+    showPreviewImage(img, blobSrc);
     enablePreviewZoom();
-  }).catch(() => {
+    return blobSrc;
+  }).catch((err) => {
+    if (err && err.name === "AbortError") return;
     if (token !== state.previewToken) return;
     originalFailed = true;
     if (thumbReady) {
@@ -1548,12 +2572,14 @@ function openImagePreview(item, token) {
     }
     failIfNeeded();
   });
+  schedulePreviewNeighborPrefetch();
 }
 
 async function playLivpMotion(item, token) {
   const body = $("previewBody");
   if (token !== state.previewToken) return;
-  body.innerHTML = `${previewPlaceholder("正在加载实况视频…")}<video class="preview-media hidden" src="/api/preview/livp-motion?fs_id=${item.fs_id}" controls autoplay></video>
+  body.classList.add("preview-image");
+  body.innerHTML = `<div class="preview-stage">${previewPlaceholder("正在加载实况视频…")}<video class="preview-media hidden" src="/api/preview/livp-motion?fs_id=${item.fs_id}" controls autoplay></video></div>
     <p><button type="button" id="btnBackStill">返回照片</button></p>`;
   bindPreviewMedia(body.querySelector("video"), token);
   const back = $("btnBackStill");
@@ -1585,13 +2611,21 @@ async function openPreview(item) {
   state.previewToken = token;
   resetPreviewView();
   previewSiblings(item);
+  stashPreviewVideos();
+  if (!previewItemLoaded(item.path)) {
+    revealPreviewItemInList(item).catch(() => {});
+  }
   $("previewMask").classList.remove("hidden");
   $("previewTitle").textContent = `${item.name || item.path}  (${state.previewIndex + 1}/${state.previewList.length})`;
   $("previewOfficial").href = item.official_url || "#";
   $("previewDownload").href = downloadHref(item);
   fillPreviewMeta(item);
+  syncPreviewNav(item);
+  abortPreviewFetchesExcept(previewKeepIds());
   const body = $("previewBody");
+  body.classList.remove("preview-image");
   if (!state.settings.click_preview_enabled) {
+    hidePreviewNav();
     body.innerHTML = `<p class="muted">点击预览已关闭。可以直接下载，或打开官方页面。</p>
       <p><a class="btn" href="${downloadHref(item)}">下载文件</a></p>`;
     return;
@@ -1600,16 +2634,20 @@ async function openPreview(item) {
   const src = `/api/preview/file?fs_id=${item.fs_id}`;
   if (isImageItem(item)) {
     openImagePreview(item, token);
-  } else if (["mp4", "webm", "mov", "mkv"].includes(ext) || item.category === 1) {
-    body.innerHTML = `${previewPlaceholder("正在加载视频…")}<video class="preview-media hidden" src="${src}" controls></video>`;
-    bindPreviewMedia(body.querySelector("video"), token);
+  } else if (isVideoItem(item) || ["mp4", "webm", "mov", "mkv"].includes(ext) || item.category === 1) {
+    mountPreviewVideo(item, token);
+    previewCurrentReady = Promise.resolve();
+    schedulePreviewNeighborPrefetch();
   } else if (["mp3", "flac", "wav", "aac"].includes(ext) || item.category === 2) {
+    hidePreviewNav();
     body.innerHTML = `${previewPlaceholder("正在加载音频…")}<audio class="preview-media hidden" src="${src}" controls></audio>`;
     bindPreviewMedia(body.querySelector("audio"), token);
   } else if (ext === "pdf") {
+    hidePreviewNav();
     body.innerHTML = `${previewPlaceholder("正在加载文档…")}<iframe class="preview-media hidden" src="${src}"></iframe>`;
     bindPreviewMedia(body.querySelector("iframe"), token);
   } else if (["txt", "md", "json", "csv", "log"].includes(ext)) {
+    hidePreviewNav();
     body.innerHTML = previewPlaceholder("正在加载文本…");
     try {
       const text = await fetch(src).then((r) => r.text());
@@ -1621,6 +2659,7 @@ async function openPreview(item) {
       body.innerHTML = `<p class="muted">预览加载失败，可下载或打开官方页面。</p>`;
     }
   } else {
+    hidePreviewNav();
     body.innerHTML = `<p>该类型暂不内嵌预览，可下载或打开官方页面。</p><p><a class="btn" href="${downloadHref(item)}">下载文件</a></p>`;
   }
 }
@@ -1828,7 +2867,9 @@ async function loadFiles(reset, options = {}) {
   if (reset) {
     state.fileOffset = 0;
     state.fileItems = [];
+    state.fileHasMore = false;
     clearPrefetch("files");
+    resetPreviewExtra();
     resetThumbLoads();
   }
   const limit = pageLimit();
@@ -1860,9 +2901,11 @@ async function loadFiles(reset, options = {}) {
   if (reset) paint();
   if (scrollSnap) restoreScroll(scrollSnap);
   $("fileHint").textContent = `${state.filePath} ｜ 已显示 ${state.fileItems.length} / ${data.total} ｜ 目录 ${data.dir_total} ｜ 文件 ${data.file_total}`;
+  state.fileHasMore = !!data.has_more;
   setMoreButtons(["btnLoadMore", "btnLoadMoreTop"], !!data.has_more);
   prefetchNextFiles(!!data.has_more);
   treeTask.catch(() => {});
+  saveBrowseSession();
   api("/api/recents", { method: "POST", body: JSON.stringify({ path: state.filePath, name: state.filePath.split("/").pop() || "/", isdir: true }) })
     .then(() => loadQuickLists())
     .catch(() => {});
@@ -1945,7 +2988,9 @@ async function runSearch(reset) {
   if (reset) {
     state.searchOffset = 0;
     state.searchItems = [];
+    state.searchHasMore = false;
     clearPrefetch("search");
+    resetPreviewExtra();
   }
   const limit = pageLimit();
   const params = searchParams(state.searchOffset, limit);
@@ -1961,6 +3006,7 @@ async function runSearch(reset) {
   if (reset) paint();
   if (scrollSnap) restoreScroll(scrollSnap);
   $("searchHint").textContent = `共 ${data.total} 条，已显示 ${state.searchItems.length}`;
+  state.searchHasMore = !!data.has_more;
   setMoreButtons(["btnSearchMore", "btnSearchMoreTop"], !!data.has_more);
   prefetchNextSearch(!!data.has_more);
 }
@@ -1971,8 +3017,11 @@ async function loadSettings() {
   $("setPageSize").value = state.settings.page_size;
   $("setListMode").value = state.settings.list_mode;
   $("setBrowseMode").value = state.settings.browse_mode;
+  renderThemePicker();
+  applyTheme(state.settings.theme);
   $("setSync").checked = !!state.settings.sync_enabled;
   $("setSyncMin").value = state.settings.sync_interval_min;
+  if ($("setApiLog")) $("setApiLog").checked = state.settings.api_log_enabled !== false;
   const sync = await api("/api/sync/status");
   $("syncHint").textContent = sync.message || "尚未执行增量更新";
 }
@@ -1992,21 +3041,37 @@ async function setClickPreview(enabled) {
   await persistPreviewSettings();
 }
 
-$("btnBrowseFolder").onclick = () => { state.settings.browse_mode = "folder"; syncModeButtons(); loadFiles(true); };
-$("btnBrowseTree").onclick = () => { state.settings.browse_mode = "tree"; state.treeReady = false; syncModeButtons(); loadFiles(true); };
+$("btnBrowseFolder").onclick = () => { state.settings.browse_mode = "folder"; syncModeButtons(); persistBrowseSettings(); loadFiles(true); };
+$("btnBrowseTree").onclick = () => { state.settings.browse_mode = "tree"; state.treeReady = false; syncModeButtons(); persistBrowseSettings(); loadFiles(true); };
 function rerenderFilePane() {
-  renderFileItems(state.fileItems, "filePane");
+  const pane = $("filePane");
+  const mode = state.settings.list_mode;
+  const gallery = pane && pane.querySelector(".gallery");
+  const galleryMode = pane && (pane.classList.contains("mode-thumb") || pane.classList.contains("mode-large"));
+  if (gallery && galleryMode && (mode === "thumb" || mode === "large")) {
+    pane.className = `file-pane mode-${mode}`;
+    gallery.classList.toggle("large", mode === "large");
+    fillThumbs(state.fileItems);
+  } else {
+    renderFileItems(state.fileItems, "filePane");
+  }
   const pref = state.prefetch.files;
   if (pref && pref.data) prefetchThumbs(pref.data.items || []);
 }
-$("btnModeList").onclick = () => { state.settings.list_mode = "list"; syncModeButtons(); rerenderFilePane(); };
-$("btnModeThumb").onclick = () => { state.settings.list_mode = "thumb"; syncModeButtons(); rerenderFilePane(); };
-$("btnModeLarge").onclick = () => { state.settings.list_mode = "large"; syncModeButtons(); rerenderFilePane(); };
+$("btnModeList").onclick = () => { state.settings.list_mode = "list"; syncModeButtons(); persistBrowseSettings(); rerenderFilePane(); };
+$("btnModeThumb").onclick = () => { state.settings.list_mode = "thumb"; syncModeButtons(); persistBrowseSettings(); rerenderFilePane(); };
+$("btnModeLarge").onclick = () => { state.settings.list_mode = "large"; syncModeButtons(); persistBrowseSettings(); rerenderFilePane(); };
 $("listPreviewToggle").onchange = () => setListPreview($("listPreviewToggle").checked);
 $("clickPreviewToggle").onchange = () => setClickPreview($("clickPreviewToggle").checked);
 $("photoListPreviewToggle").onchange = () => setListPreview($("photoListPreviewToggle").checked);
 $("photoClickPreviewToggle").onchange = () => setClickPreview($("photoClickPreviewToggle").checked);
-$("pageSizeInput").onchange = () => loadFiles(true);
+$("pageSizeInput").onchange = () => {
+  state.settings.page_size = Math.max(20, Math.min(500, Number($("pageSizeInput").value || 100)));
+  $("pageSizeInput").value = state.settings.page_size;
+  persistBrowseSettings();
+  if (state.view === "photos") loadPhotos(true);
+  else loadFiles(true);
+};
 function backToTop() {
   window.scrollTo({ top: 0, behavior: "smooth" });
   ["filePane", "photoPane", "searchPane", "fileTree"].forEach((id) => {
@@ -2032,6 +3097,11 @@ $("previewBody").addEventListener("wheel", (ev) => {
   const factor = ev.deltaY < 0 ? 1.15 : 1 / 1.15;
   setPreviewScale(previewView.scale * factor, ev.clientX, ev.clientY);
 }, { passive: false });
+$("previewBody").addEventListener("click", (ev) => {
+  if (!previewView.enabled || previewView.scale !== 1) return;
+  if (!ev.target.closest(".preview-stage")) return;
+  setPreviewScale(2, ev.clientX, ev.clientY);
+});
 $("previewBody").addEventListener("pointerdown", (ev) => {
   const stage = ev.target.closest(".preview-stage");
   if (!stage || !previewView.enabled || previewView.scale <= 1 || ev.button !== 0) return;
@@ -2061,8 +3131,25 @@ $("previewBody").addEventListener("pointercancel", () => {
 $("previewMask").addEventListener("click", (ev) => {
   if (ev.target === $("previewMask")) closePreview();
 });
+$("fileOpMask").addEventListener("click", (ev) => {
+  if (ev.target === $("fileOpMask")) closeFileOp();
+});
 document.addEventListener("keydown", (ev) => {
-  if (ev.key === "Escape" && !$("previewMask").classList.contains("hidden")) closePreview();
+  if (fileOpOpen() && ev.key === "Escape") {
+    ev.preventDefault();
+    closeFileOp();
+    return;
+  }
+  if ($("previewMask").classList.contains("hidden")) return;
+  if (ev.key === "Escape") closePreview();
+  if (ev.key === "ArrowLeft") {
+    ev.preventDefault();
+    stepPreview(-1);
+  }
+  if (ev.key === "ArrowRight") {
+    ev.preventDefault();
+    stepPreview(1);
+  }
 });
 $("btnSaveSettings").onclick = async () => {
   try {
@@ -2074,6 +3161,8 @@ $("btnSaveSettings").onclick = async () => {
       browse_mode: $("setBrowseMode").value,
       sync_enabled: $("setSync").checked,
       sync_interval_min: Number($("setSyncMin").value || 30),
+      api_log_enabled: $("setApiLog") ? $("setApiLog").checked : true,
+      theme: state.settings.theme || "qianning",
     };
     const data = await api("/api/settings", { method: "POST", body: JSON.stringify(payload) });
     applySettings(data.settings || {});
@@ -2124,17 +3213,283 @@ function jumpToPath(path, isdir) {
   });
 }
 
+function highlightLocatedItem(path) {
+  const pane = $("filePane");
+  if (!pane) return;
+  pane.querySelectorAll(".located").forEach((el) => el.classList.remove("located"));
+  const el = [...pane.querySelectorAll("[data-path]")].find((node) => node.dataset.path === path);
+  if (!el) return;
+  el.classList.add("located");
+  el.scrollIntoView({ block: "nearest" });
+}
+
 async function locateInTree(path) {
   try {
     const item = await api(`/api/item?path=${encodeURIComponent(path)}`);
-    state.settings.browse_mode = "tree";
-    state.treeReady = false;
+    const dir = item.isdir ? item.path : (item.parent || parentPath(item.path));
+    const onFiles = state.view === "files";
     state.locatePath = item.path;
-    state.filePath = item.isdir ? item.path : (item.parent || parentPath(item.path));
+    if (state.settings.browse_mode !== "tree") {
+      state.settings.browse_mode = "tree";
+      syncModeButtons();
+    }
     showView("files");
-    await loadFiles(true, { focus: item.isdir ? "" : item.path });
+    $("fileLayout").classList.add("with-tree");
+    $("fileTree").classList.remove("hidden");
+    if (!state.treeReady) await rebuildTree();
+    await expandTreeTo(dir);
+    if (!onFiles) {
+      state.filePath = dir;
+      await loadFiles(true, { focus: item.isdir ? "" : item.path });
+      return;
+    }
+    highlightLocatedItem(item.path);
   } catch (err) {
     toast(err.message);
+  }
+}
+
+async function copyPaths(paths) {
+  const list = (paths || []).filter(Boolean);
+  const text = (list.length ? list : [state.filePath]).join("\n");
+  await navigator.clipboard.writeText(text);
+  toast("路径已复制");
+}
+
+function fileOpMask() {
+  return $("fileOpMask");
+}
+
+function closeFileOp() {
+  const mask = fileOpMask();
+  if (mask) mask.classList.add("hidden");
+}
+
+function fileOpOpen() {
+  const mask = fileOpMask();
+  return !!(mask && !mask.classList.contains("hidden"));
+}
+
+function itemBaseName(path) {
+  return String(path || "").split("/").pop() || path || "";
+}
+
+function defaultMoveDest(paths) {
+  if (state.view === "files" && state.filePath) return state.filePath;
+  const first = (paths || [])[0];
+  return first ? parentPath(first) : "/";
+}
+
+function moveDestBlocked(paths, dest) {
+  return (paths || []).some((path) => dest === path || dest.startsWith(`${path}/`));
+}
+
+function moveDestUnchanged(paths, dest) {
+  return (paths || []).every((path) => parentPath(path) === dest);
+}
+
+async function refreshAfterFileOp() {
+  if (state.view === "photos") await loadPhotos(true);
+  else if (state.view === "search") await runSearch(true);
+  else await loadFiles(true);
+}
+
+async function movePaths(paths) {
+  const list = (paths || []).filter(Boolean);
+  if (!list.length) return toast("请先勾选文件或目录");
+  openMoveDialog(list);
+}
+
+async function renamePaths(paths) {
+  const list = (paths || []).filter(Boolean);
+  if (!list.length) return toast("请先勾选文件或目录");
+  openRenameDialog(list);
+}
+
+function openMoveDialog(paths) {
+  const card = $("fileOpCard");
+  const mask = fileOpMask();
+  if (!card || !mask) return;
+  let dest = defaultMoveDest(paths);
+  const names = paths.map((path) => itemBaseName(path));
+  card.innerHTML = `
+    <h2>移动 ${paths.length} 项</h2>
+    <p class="file-op-lead">选择目标文件夹，然后移动到该位置。</p>
+    <div class="file-op-list">${names.map((name) => `<div>${escapeHtml(name)}</div>`).join("")}</div>
+    <div class="file-op-crumb" id="moveCrumb"></div>
+    <div class="row" style="margin:0 0 8px">
+      <button type="button" id="btnMoveUp">上级目录</button>
+    </div>
+    <div class="file-op-dirs" id="moveDirList"><p class="muted">正在读取目录…</p></div>
+    <p class="file-op-dest">将移动到 <b id="moveDestLabel">${escapeHtml(dest)}</b></p>
+    <p class="file-op-error" id="moveError"></p>
+    <div class="file-op-actions">
+      <button type="button" id="btnMoveCancel">取消</button>
+      <button type="button" class="primary" id="btnMoveConfirm">移动到此处</button>
+    </div>`;
+  mask.classList.remove("hidden");
+
+  const setError = (text) => {
+    if ($("moveError")) $("moveError").textContent = text || "";
+  };
+  const syncConfirm = () => {
+    const blocked = moveDestBlocked(paths, dest);
+    const unchanged = moveDestUnchanged(paths, dest);
+    $("btnMoveConfirm").disabled = blocked || unchanged;
+    if (blocked) setError("不能移动到所选目录自身或其子目录中");
+    else if (unchanged) setError("这些项目已经在当前目录中");
+    else setError("");
+    $("btnMoveUp").disabled = dest === "/";
+    $("moveDestLabel").textContent = dest;
+  };
+  const renderCrumb = () => {
+    const parts = dest === "/" ? ["/"] : ["/", ...dest.split("/").filter(Boolean)];
+    let acc = "";
+    $("moveCrumb").innerHTML = parts.map((part, idx) => {
+      acc = idx === 0 ? "/" : `${acc === "/" ? "" : acc}/${part}`.replace("//", "/");
+      const current = idx === 0 ? "/" : acc;
+      return `<button type="button" data-move-path="${escapeHtml(current)}">${idx === 0 ? "根目录" : escapeHtml(part)}</button>`;
+    }).join("<span class='muted'>/</span>");
+    $("moveCrumb").querySelectorAll("[data-move-path]").forEach((btn) => {
+      btn.onclick = () => loadMoveDir(btn.dataset.movePath);
+    });
+  };
+  const loadMoveDir = async (path) => {
+    dest = path || "/";
+    renderCrumb();
+    syncConfirm();
+    $("moveDirList").innerHTML = `<p class="muted">正在读取目录…</p>`;
+    try {
+      const data = await api(`/api/browse/dirs?path=${encodeURIComponent(dest)}`);
+      const items = data.items || [];
+      $("moveDirList").innerHTML = items.map((item) => `
+        <button type="button" class="file-op-dir" data-move-path="${escapeHtml(item.path)}">
+          <span class="file-glyph kind-folder">${FILE_GLYPHS.folder}</span>
+          <span>${escapeHtml(item.name)}</span>
+        </button>`).join("") || `<p class="muted">这个目录里没有子文件夹</p>`;
+      $("moveDirList").querySelectorAll("[data-move-path]").forEach((btn) => {
+        btn.onclick = () => loadMoveDir(btn.dataset.movePath);
+        btn.ondblclick = () => loadMoveDir(btn.dataset.movePath);
+      });
+    } catch (err) {
+      $("moveDirList").innerHTML = `<p class="muted">${escapeHtml(err.message)}</p>`;
+    }
+  };
+
+  $("btnMoveCancel").onclick = closeFileOp;
+  $("btnMoveUp").onclick = () => { if (dest !== "/") loadMoveDir(parentPath(dest)); };
+  $("btnMoveConfirm").onclick = async () => {
+    if (moveDestBlocked(paths, dest) || moveDestUnchanged(paths, dest)) return;
+    $("btnMoveConfirm").disabled = true;
+    try {
+      await api("/api/files/move", { method: "POST", body: JSON.stringify({ paths, dest }) });
+      paths.forEach((path) => state.fileSelected.delete(path));
+      closeFileOp();
+      toast("移动完成");
+      await refreshAfterFileOp();
+    } catch (err) {
+      setError(err.message);
+      $("btnMoveConfirm").disabled = false;
+    }
+  };
+  loadMoveDir(dest);
+}
+
+function openRenameDialog(paths) {
+  const card = $("fileOpCard");
+  const mask = fileOpMask();
+  if (!card || !mask) return;
+  const single = paths.length === 1;
+  const current = single ? itemBaseName(paths[0]) : "";
+  card.innerHTML = single ? `
+    <h2>重命名</h2>
+    <p class="file-op-lead">${escapeHtml(current)}</p>
+    <div class="file-op-fields">
+      <label>新名称<input id="renameName" value="${escapeHtml(current)}" /></label>
+    </div>
+    <p class="file-op-error" id="renameError"></p>
+    <div class="file-op-actions">
+      <button type="button" id="btnRenameCancel">取消</button>
+      <button type="button" class="primary" id="btnRenameConfirm">重命名</button>
+    </div>` : `
+    <h2>批量重命名 ${paths.length} 项</h2>
+    <p class="file-op-lead">给这些名称统一加上前缀或后缀。</p>
+    <div class="file-op-fields">
+      <label>前缀<input id="renamePrefix" placeholder="可留空" /></label>
+      <label>后缀<input id="renameSuffix" placeholder="可留空" /></label>
+    </div>
+    <div class="file-op-preview" id="renamePreview"></div>
+    <p class="file-op-error" id="renameError"></p>
+    <div class="file-op-actions">
+      <button type="button" id="btnRenameCancel">取消</button>
+      <button type="button" class="primary" id="btnRenameConfirm">重命名</button>
+    </div>`;
+  mask.classList.remove("hidden");
+
+  const setError = (text) => {
+    if ($("renameError")) $("renameError").textContent = text || "";
+  };
+  const previewBatch = () => {
+    if (single) return;
+    const prefix = $("renamePrefix").value || "";
+    const suffix = $("renameSuffix").value || "";
+    $("renamePreview").innerHTML = paths.map((path) => {
+      const old = itemBaseName(path);
+      const next = `${prefix}${old}${suffix}`;
+      return `<div><span class="muted">${escapeHtml(old)}</span><span class="muted">→</span><span>${escapeHtml(next)}</span></div>`;
+    }).join("");
+  };
+  const submit = async () => {
+    const payload = { paths };
+    if (single) {
+      const name = ($("renameName").value || "").trim();
+      if (!name) return setError("请输入新名称");
+      if (name === current) return setError("名称没有变化");
+      if (name.includes("/")) return setError("名称里不能包含 /");
+      payload.newname = name;
+    } else {
+      payload.prefix = $("renamePrefix").value || "";
+      payload.suffix = $("renameSuffix").value || "";
+      if (!payload.prefix && !payload.suffix) return setError("请填写前缀或后缀");
+    }
+    $("btnRenameConfirm").disabled = true;
+    try {
+      await api("/api/files/rename", { method: "POST", body: JSON.stringify(payload) });
+      paths.forEach((path) => state.fileSelected.delete(path));
+      closeFileOp();
+      toast("重命名完成");
+      await refreshAfterFileOp();
+    } catch (err) {
+      setError(err.message);
+      $("btnRenameConfirm").disabled = false;
+    }
+  };
+
+  $("btnRenameCancel").onclick = closeFileOp;
+  $("btnRenameConfirm").onclick = submit;
+  if (single) {
+    const input = $("renameName");
+    input.focus();
+    const dot = current.lastIndexOf(".");
+    if (dot > 0) input.setSelectionRange(0, dot);
+    else input.select();
+    input.onkeydown = (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        submit();
+      }
+    };
+  } else {
+    previewBatch();
+    $("renamePrefix").focus();
+    $("renamePrefix").oninput = previewBatch;
+    $("renameSuffix").oninput = previewBatch;
+    $("renamePrefix").onkeydown = $("renameSuffix").onkeydown = (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        submit();
+      }
+    };
   }
 }
 
@@ -2181,7 +3536,10 @@ function photoCardHtml(item) {
           <div class="row">
             <label class="inline"><input type="checkbox" data-select="${escapeHtml(item.path)}" ${state.fileSelected.has(item.path) ? "checked" : ""}> 选</label>
             <a href="${downloadHref(item)}">下载</a>
-            <button data-locate="${escapeHtml(item.path)}">定位</button>
+            <button type="button" data-locate="${escapeHtml(item.path)}">定位</button>
+            <button type="button" data-copy-path="${escapeHtml(item.path)}">复制路径</button>
+            <button type="button" data-move="${escapeHtml(item.path)}">移动</button>
+            <button type="button" data-rename="${escapeHtml(item.path)}">重命名</button>
           </div>
         </div>`;
 }
@@ -2190,6 +3548,7 @@ function bindPhotoCards(root) {
   root.querySelectorAll(".gallery-card").forEach((card) => {
     card.onclick = (ev) => {
       if (ev.target.closest("a, input, button")) return;
+      if (hasTextSelection()) return;
       openPreview(state.photoItems.find((x) => x.path === card.dataset.path));
     };
   });
@@ -2206,6 +3565,7 @@ function bindPhotoCards(root) {
       locateInTree(btn.dataset.locate);
     };
   });
+  bindItemOps(root);
 }
 
 function renderPhotoItems(items) {
@@ -2246,7 +3606,9 @@ async function loadPhotos(reset) {
   if (reset) {
     state.photoOffset = 0;
     state.photoItems = [];
+    state.photoHasMore = false;
     clearPrefetch("photos");
+    resetPreviewExtra();
     resetThumbLoads();
   }
   const limit = Number($("pageSizeInput")?.value || 100);
@@ -2264,10 +3626,12 @@ async function loadPhotos(reset) {
   const scrollSnap = reset ? null : keepScrollDuring(paint);
   if (reset) paint();
   $("photoHint").textContent = `共 ${data.total} 张，已显示 ${state.photoItems.length}，按${state.photoGroup === "dir" ? "目录" : "日期"}分组`;
+  state.photoHasMore = !!data.has_more;
   setMoreButtons(["btnPhotoMore", "btnPhotoMoreTop"], !!data.has_more);
   fillThumbs(reset ? state.photoItems : incoming);
   if (scrollSnap) restoreScroll(scrollSnap);
   prefetchNextPhotos(!!data.has_more);
+  saveBrowseSession();
 }
 
 async function loadRecycle() {
@@ -2306,6 +3670,72 @@ async function loadLogs() {
   ], data.items || []);
 }
 
+function prettyJson(value) {
+  try {
+    return JSON.stringify(value ?? null, null, 2);
+  } catch (err) {
+    return String(value ?? "");
+  }
+}
+
+function apiLogDurationClass(item) {
+  if (!item.ok) return "fail";
+  if (Number(item.duration_ms || 0) >= 1000) return "slow";
+  return "";
+}
+
+async function loadApiLogs() {
+  const params = new URLSearchParams({
+    limit: "200",
+    source: $("apiLogSource").value,
+    status: $("apiLogStatus").value,
+    q: $("apiLogQuery").value.trim(),
+    min_ms: String(Number($("apiLogMinMs").value || 0)),
+  });
+  const data = await api(`/api/api-logs?${params.toString()}`);
+  const summary = data.summary || {};
+  $("apiLogSummary").innerHTML = [
+    ["记录", summary.count || 0],
+    ["失败", summary.fail || 0],
+    ["平均耗时", `${summary.avg_ms || 0} ms`],
+    ["最慢", summary.max_ms ? `${summary.max_ms} ms` : "-"],
+  ].map(([label, value]) => `<div class="stat"><span class="muted">${label}</span><b>${escapeHtml(String(value))}</b></div>`).join("");
+  $("apiLogHint").textContent = data.enabled === false
+    ? "接口日志当前已关闭。打开设置里的开关后，才会继续记录新的请求。"
+    : (summary.slowest ? `当前最慢：${summary.slowest}` : "点一条记录可展开请求和回包。");
+  const items = data.items || [];
+  const maxMs = Math.max(...items.map((item) => Number(item.duration_ms || 0)), 1);
+  $("apiLogList").innerHTML = items.map((item, idx) => {
+    const width = Math.max(4, Math.round((Number(item.duration_ms || 0) / maxMs) * 100));
+    return `<article class="api-log-item ${apiLogDurationClass(item)}" data-api-log="${idx}">
+      <button type="button" class="api-log-head">
+        <span>${escapeHtml(item.ts || "")}</span>
+        <span>${item.source === "baidu" ? "百度" : "本站"}</span>
+        <span>${escapeHtml(item.method || "")}</span>
+        <span class="api-log-name" title="${escapeHtml(item.name || "")}">${escapeHtml(item.name || "")}</span>
+        <span>${escapeHtml(String(item.status ?? ""))}</span>
+        <span>
+          <span class="api-log-bar"><i style="width:${width}%"></i></span>
+          ${escapeHtml(String(item.duration_ms || 0))} ms
+        </span>
+      </button>
+      <div class="api-log-detail">
+        <div>
+          <h3>请求 ${escapeHtml(item.request_id || "")}</h3>
+          <pre>${escapeHtml(prettyJson(item.request))}</pre>
+        </div>
+        <div>
+          <h3>回包${item.error ? ` · ${escapeHtml(item.error)}` : ""}</h3>
+          <pre>${escapeHtml(prettyJson(item.response))}</pre>
+        </div>
+      </div>
+    </article>`;
+  }).join("") || `<p class="muted">暂无接口日志</p>`;
+  $("apiLogList").querySelectorAll(".api-log-head").forEach((btn) => {
+    btn.onclick = () => btn.parentElement.classList.toggle("open");
+  });
+}
+
 $("recentList").onclick = async (ev) => {
   const del = ev.target.closest("[data-del-recent]");
   if (del) {
@@ -2336,57 +3766,29 @@ $("btnFavCurrent").onclick = async () => {
   toast(data.starred ? "已收藏" : "已取消收藏");
   loadQuickLists();
 };
-$("btnCopyPath").onclick = async () => {
-  const paths = [...state.fileSelected];
-  const text = (paths.length ? paths : [state.filePath]).join("\n");
-  await navigator.clipboard.writeText(text);
-  toast("路径已复制");
-};
+$("btnCopyPath").onclick = () => copyPaths([...state.fileSelected]);
 $("btnDownloadSel").onclick = () => downloadItems(selectedListedItems());
 $("btnDownloadSearch").onclick = () => downloadItems(selectedListedItems());
 $("btnDownloadPhotos").onclick = () => downloadItems(selectedListedItems());
-$("btnMoveSel").onclick = async () => {
-  const paths = [...state.fileSelected];
-  if (!paths.length) return toast("请先勾选文件或目录");
-  const dest = prompt("移动到哪个目录？", state.filePath);
-  if (!dest) return;
-  await api("/api/files/move", { method: "POST", body: JSON.stringify({ paths, dest }) });
-  state.fileSelected.clear();
-  toast("移动完成");
-  loadFiles(true);
+$("btnMoveSel").onclick = () => movePaths([...state.fileSelected]);
+$("btnRenameSel").onclick = () => renamePaths([...state.fileSelected]);
+$("btnPrevPreview").onclick = () => stepPreview(-1);
+$("btnNextPreview").onclick = () => stepPreview(1);
+$("btnPrevPreviewSide").onclick = (ev) => {
+  ev.preventDefault();
+  ev.stopPropagation();
+  stepPreview(-1);
 };
-$("btnRenameSel").onclick = async () => {
-  const paths = [...state.fileSelected];
-  if (!paths.length) return toast("请先勾选文件或目录");
-  const payload = { paths };
-  if (paths.length === 1) {
-    const name = prompt("新名称", paths[0].split("/").pop());
-    if (!name) return;
-    payload.newname = name;
-  } else {
-    payload.prefix = prompt("批量前缀，可留空", "") || "";
-    payload.suffix = prompt("批量后缀，可留空", "") || "";
-  }
-  await api("/api/files/rename", { method: "POST", body: JSON.stringify(payload) });
-  state.fileSelected.clear();
-  toast("重命名完成");
-  loadFiles(true);
-};
-$("btnPrevPreview").onclick = () => {
-  if (!state.previewList.length) return;
-  state.previewIndex = (state.previewIndex - 1 + state.previewList.length) % state.previewList.length;
-  openPreview(state.previewList[state.previewIndex]);
-};
-$("btnNextPreview").onclick = () => {
-  if (!state.previewList.length) return;
-  state.previewIndex = (state.previewIndex + 1) % state.previewList.length;
-  openPreview(state.previewList[state.previewIndex]);
+$("btnNextPreviewSide").onclick = (ev) => {
+  ev.preventDefault();
+  ev.stopPropagation();
+  stepPreview(1);
 };
 $("btnPhotoSizeSmall").onclick = () => applyPhotoSize("small");
 $("btnPhotoSizeMedium").onclick = () => applyPhotoSize("medium");
 $("btnPhotoSizeLarge").onclick = () => applyPhotoSize("large");
-$("btnPhotoDate").onclick = () => { state.photoGroup = "date"; loadPhotos(true); };
-$("btnPhotoDir").onclick = () => { state.photoGroup = "dir"; loadPhotos(true); };
+$("btnPhotoDate").onclick = () => { state.photoGroup = "date"; syncPhotoGroupButtons(); persistBrowseSettings(); loadPhotos(true); };
+$("btnPhotoDir").onclick = () => { state.photoGroup = "dir"; syncPhotoGroupButtons(); persistBrowseSettings(); loadPhotos(true); };
 $("btnPhotoTaken").onclick = async () => {
   $("photoHint").textContent = "正在拉取拍摄时间…";
   const limit = Number($("pageSizeInput")?.value || 100);
@@ -2406,6 +3808,13 @@ $("btnRecycleRestore").onclick = async () => {
 };
 $("btnLogRefresh").onclick = loadLogs;
 $("logKind").onchange = loadLogs;
+$("btnApiLogRefresh").onclick = loadApiLogs;
+$("apiLogSource").onchange = loadApiLogs;
+$("apiLogStatus").onchange = loadApiLogs;
+$("apiLogMinMs").onchange = loadApiLogs;
+$("apiLogQuery").onkeydown = (ev) => {
+  if (ev.key === "Enter") loadApiLogs();
+};
 
 $("btnSyncNow").onclick = async () => {
   try {

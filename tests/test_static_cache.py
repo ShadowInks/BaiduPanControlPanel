@@ -26,6 +26,10 @@ def test_html_entry_is_not_stored_and_assets_use_content_hash():
     assert f"/static/app.js?v={js_hash}" in home.text
     assert f"/static/style.css?v={css_hash}" in home.text
     assert "20261222" not in home.text
+    assert 'id="btnPrevPreviewSide"' in home.text
+    assert 'id="btnNextPreviewSide"' in home.text
+    assert "上一张" in home.text
+    assert "下一张" in home.text
 
     hashed_js = client.get("/static/app.js", params={"v": js_hash})
     assert hashed_js.status_code == 200

@@ -266,6 +266,15 @@ def access(**fields: Any) -> None:
     emit("access", fields.pop("event", "http"), **fields)
 
 
+def api_log_enabled() -> bool:
+    try:
+        from . import config
+
+        return bool(config.load().get("api_log_enabled", True))
+    except Exception:
+        return True
+
+
 def baidu(event: str = "request", **fields: Any) -> None:
     stats = baidu_stats_var.get()
     if stats is not None:
@@ -278,6 +287,8 @@ def baidu(event: str = "request", **fields: Any) -> None:
                 "ok": fields.get("ok"),
             }
         )
+    if not api_log_enabled():
+        return
     level = "error" if fields.get("ok") is False else "info"
     emit("baidu", event, level=level, **fields)
 
@@ -409,30 +420,31 @@ class AccessLogMiddleware:
             req_body = b"".join(body_chunks)
             resp_body = b"".join(resp_chunks)
             level = "error" if failed or status >= 500 else ("warning" if status >= 400 else "info")
-            emit(
-                "access",
-                "http",
-                level=level,
-                request_id=rid,
-                ip=ip,
-                method=method,
-                path=path,
-                query=query_dict(query),
-                request_headers=req_headers,
-                request_body=parse_body(req_body, req_ctype) if req_body else None,
-                request_bytes=body_bytes,
-                status=status,
-                response_headers=resp_headers,
-                response_body=summarize_payload(resp_body, resp_headers.get("content-type", "")) if capture_resp else {
-                    "_captured": False,
-                    "_bytes": resp_bytes,
-                    "content_type": resp_headers.get("content-type", ""),
-                },
-                response_bytes=resp_bytes,
-                duration_ms=duration_ms,
-                error=str(failed) if failed else "",
-                **baidu_request_summary(),
-            )
+            if api_log_enabled() and path != "/api/api-logs":
+                emit(
+                    "access",
+                    "http",
+                    level=level,
+                    request_id=rid,
+                    ip=ip,
+                    method=method,
+                    path=path,
+                    query=query_dict(query),
+                    request_headers=req_headers,
+                    request_body=parse_body(req_body, req_ctype) if req_body else None,
+                    request_bytes=body_bytes,
+                    status=status,
+                    response_headers=resp_headers,
+                    response_body=summarize_payload(resp_body, resp_headers.get("content-type", "")) if capture_resp else {
+                        "_captured": False,
+                        "_bytes": resp_bytes,
+                        "content_type": resp_headers.get("content-type", ""),
+                    },
+                    response_bytes=resp_bytes,
+                    duration_ms=duration_ms,
+                    error=str(failed) if failed else "",
+                    **baidu_request_summary(),
+                )
             baidu_stats_var.reset(stats_token)
             client_ip_var.reset(ip_token)
             request_id_var.reset(rid_token)
@@ -451,3 +463,146 @@ def _should_capture_response(path: str, content_type: str) -> bool:
     if ctype in {"application/octet-stream"} and path.startswith("/api/"):
         return False
     return False
+
+
+def _iter_jsonl_reverse(path) -> Any:
+    if not path.exists():
+        return
+    with path.open("rb") as fh:
+        fh.seek(0, 2)
+        pos = fh.tell()
+        buf = b""
+        while pos > 0:
+            read_size = min(65536, pos)
+            pos -= read_size
+            fh.seek(pos)
+            buf = fh.read(read_size) + buf
+            lines = buf.split(b"\n")
+            buf = lines[0]
+            for line in reversed(lines[1:]):
+                if line.strip():
+                    yield line
+        if buf.strip():
+            yield buf
+
+
+def _api_log_match(row: dict[str, Any], source: str, query: str, status: str, min_ms: float) -> bool:
+    category = row.get("category")
+    if category not in {"access", "baidu"}:
+        return False
+    path = str(row.get("path") or "")
+    if category == "access" and (path.startswith("/static/") or path in {"/", "/api/api-logs"}):
+        return False
+    if source == "local" and category != "access":
+        return False
+    if source == "baidu" and category != "baidu":
+        return False
+    duration = float(row.get("duration_ms") or 0)
+    if duration < min_ms:
+        return False
+    ok = True
+    if category == "access":
+        code = int(row.get("status") or 0)
+        ok = 200 <= code < 400
+    else:
+        ok = row.get("ok") is not False and int(row.get("errno") or 0) == 0
+    if status == "ok" and not ok:
+        return False
+    if status == "fail" and ok:
+        return False
+    if query:
+        blob = " ".join(
+            str(row.get(key) or "")
+            for key in ("path", "api", "url", "method", "request_id", "event")
+        ).lower()
+        if query.lower() not in blob:
+            return False
+    return True
+
+
+def _api_log_item(row: dict[str, Any]) -> dict[str, Any]:
+    category = row.get("category")
+    if category == "baidu":
+        return {
+            "id": f"{row.get('ts')}-{row.get('request_id')}-{row.get('api')}",
+            "ts": row.get("ts") or "",
+            "source": "baidu",
+            "method": row.get("method") or "GET",
+            "name": row.get("api") or row.get("url") or "",
+            "status": row.get("http_status") or row.get("errno") or "",
+            "ok": row.get("ok") is not False and int(row.get("errno") or 0) == 0,
+            "duration_ms": row.get("duration_ms") or 0,
+            "wait_ms": row.get("wait_ms") or 0,
+            "request_id": row.get("request_id") or "",
+            "bytes": 0,
+            "request": {
+                "url": row.get("url") or "",
+                "params": row.get("params") or {},
+                "json": row.get("json") or {},
+                "form": row.get("form") or {},
+            },
+            "response": row.get("payload") or row.get("response") or {"error": row.get("error") or ""},
+            "error": row.get("error") or "",
+        }
+    code = int(row.get("status") or 0)
+    return {
+        "id": f"{row.get('ts')}-{row.get('request_id')}-{row.get('path')}",
+        "ts": row.get("ts") or "",
+        "source": "local",
+        "method": row.get("method") or "",
+        "name": row.get("path") or "",
+        "status": code,
+        "ok": 200 <= code < 400,
+        "duration_ms": row.get("duration_ms") or 0,
+        "wait_ms": 0,
+        "request_id": row.get("request_id") or "",
+        "bytes": row.get("response_bytes") or 0,
+        "baidu_calls": row.get("baidu_calls") or 0,
+        "baidu_ms": row.get("baidu_ms") or 0,
+        "request": {
+            "query": row.get("query") or {},
+            "body": row.get("request_body"),
+            "headers": row.get("request_headers") or {},
+        },
+        "response": row.get("response_body"),
+        "error": row.get("error") or "",
+    }
+
+
+def list_api_logs(
+    limit: int = 200,
+    source: str = "",
+    query: str = "",
+    status: str = "",
+    min_ms: float = 0,
+) -> dict[str, Any]:
+    setup()
+    items: list[dict[str, Any]] = []
+    scanned = 0
+    for raw in _iter_jsonl_reverse(JSONL_PATH):
+        scanned += 1
+        if scanned > 20000:
+            break
+        try:
+            row = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(row, dict) or not _api_log_match(row, source, query, status, min_ms):
+            continue
+        items.append(_api_log_item(row))
+        if len(items) >= limit:
+            break
+    durations = [float(item.get("duration_ms") or 0) for item in items]
+    fails = sum(1 for item in items if not item.get("ok"))
+    slowest = max(items, key=lambda item: float(item.get("duration_ms") or 0), default=None)
+    return {
+        "enabled": api_log_enabled(),
+        "items": items,
+        "summary": {
+            "count": len(items),
+            "fail": fails,
+            "avg_ms": round(sum(durations) / len(durations), 1) if durations else 0,
+            "max_ms": round(max(durations), 1) if durations else 0,
+            "slowest": (slowest or {}).get("name") or "",
+        },
+    }

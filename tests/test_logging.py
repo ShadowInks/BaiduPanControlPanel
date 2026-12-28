@@ -87,6 +87,36 @@ def test_login_password_is_not_written_to_logs():
     assert body.get("password") == "***"
 
 
+def test_api_logs_page_reads_request_response_and_duration():
+    client = TestClient(app)
+    _unlock(client)
+    browse = client.get("/api/browse", params={"path": "/"})
+    assert browse.status_code == 200
+    data = client.get("/api/api-logs", params={"source": "local", "q": "/api/browse"}).json()
+    assert data["enabled"] is True
+    assert data["items"]
+    item = data["items"][0]
+    assert item["name"] == "/api/browse"
+    assert item["duration_ms"] >= 0
+    assert item["request"]["query"]["path"] == "/"
+    assert "items" in (item["response"] or {})
+    assert data["summary"]["count"] >= 1
+
+
+def test_api_log_switch_stops_new_access_records():
+    from app import config
+
+    client = TestClient(app)
+    _unlock(client)
+    config.update(api_log_enabled=False)
+    before = len(_read_jsonl())
+    resp = client.get("/api/browse", params={"path": "/电影"})
+    assert resp.status_code == 200
+    after = _read_jsonl()[before:]
+    assert not any(row.get("category") == "access" and row.get("path") == "/api/browse" for row in after)
+    config.update(api_log_enabled=True)
+
+
 def test_client_log_accepts_frontend_events():
     client = TestClient(app)
     _unlock(client)

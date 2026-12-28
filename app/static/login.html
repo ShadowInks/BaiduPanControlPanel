@@ -1,65 +1,20 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="qianning">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>访问验证</title>
-  <style>
-    :root { color-scheme: dark; }
-    * { box-sizing: border-box; }
-    html, body {
-      margin: 0;
-      min-height: 100%;
-      background: #0f1412;
-      color: #e7efe9;
-      font-family: "IBM Plex Sans", "Noto Sans SC", "Source Han Sans SC", sans-serif;
-    }
-    body {
-      display: grid;
-      place-items: center;
-      padding: 24px;
-    }
-    main {
-      width: min(360px, 100%);
-    }
-    h1 {
-      margin: 0 0 8px;
-      font-size: 22px;
-      font-weight: 650;
-    }
-    p {
-      margin: 0 0 18px;
-      color: #93a399;
-      font-size: 14px;
-      line-height: 1.5;
-    }
-    form { display: grid; gap: 12px; }
-    input {
-      width: 100%;
-      padding: 10px 12px;
-      border: 1px solid #2d3b34;
-      border-radius: 10px;
-      background: #101613;
-      color: #e7efe9;
-      font-size: 15px;
-    }
-    button {
-      padding: 10px 12px;
-      border: 0;
-      border-radius: 10px;
-      background: #d7a441;
-      color: #1a1408;
-      font-size: 15px;
-      font-weight: 650;
-      cursor: pointer;
-    }
-    #loginError {
-      margin: 12px 0 0;
-      color: #d36b5f;
-    }
-  </style>
+  <script>
+    (function () {
+      var fallback = "qianning";
+      var theme = fallback;
+      try { theme = localStorage.getItem("pan.theme") || fallback; } catch (err) {}
+      document.documentElement.setAttribute("data-theme", theme);
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/style.css" />
 </head>
-<body>
+<body class="gate">
   <main>
     <h1>访问验证</h1>
     <p>请输入访问密码后继续。</p>
@@ -67,7 +22,7 @@
       <input id="loginPassword" type="password" autocomplete="current-password" autofocus />
       <button type="submit">进入</button>
     </form>
-    <p id="loginError" hidden></p>
+    <p id="loginError" class="gate-error" hidden></p>
   </main>
   <script>
     const form = document.getElementById("loginForm");

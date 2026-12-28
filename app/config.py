@@ -29,6 +29,46 @@ AUTH_FIELDS = {
     "user": {},
 }
 
+THEMES = (
+    "sumo",
+    "qingkong",
+    "yehang",
+    "shatao",
+    "qingci",
+    "shimo",
+    "xinhao",
+    "huining",
+    "maofan",
+    "maoye",
+    "taotu",
+    "taoye",
+    "wulan",
+    "muzi",
+    "shibai",
+    "shiye",
+    "qianning",
+    "bowu",
+    "muhui",
+    "qiantai",
+    "mulv",
+    "mufen",
+    "mulan",
+    "muxing",
+    "muou",
+    "muqing",
+    "songyan",
+    "mucha",
+    "zhihui",
+    "yanlan",
+)
+DEFAULT_THEME = "qianning"
+
+
+def normalize_theme(value: Any) -> str:
+    theme = str(value or DEFAULT_THEME).strip()
+    return theme if theme in THEMES else DEFAULT_THEME
+
+
 DEFAULTS: dict[str, Any] = {
     "app_key": "",
     "app_secret": "",
@@ -47,9 +87,13 @@ DEFAULTS: dict[str, Any] = {
     "click_preview_enabled": True,
     "list_mode": "list",
     "browse_mode": "tree",
+    "photo_group": "date",
+    "photo_size": "small",
     "sync_enabled": True,
     "sync_interval_min": 30,
+    "api_log_enabled": True,
     "site_password": "",
+    "theme": DEFAULT_THEME,
 }
 
 
@@ -78,6 +122,7 @@ def load() -> dict[str, Any]:
     if "click_preview_enabled" not in data:
         merged["click_preview_enabled"] = True
     merged["preview_enabled"] = bool(merged.get("list_preview_enabled"))
+    merged["theme"] = normalize_theme(merged.get("theme"))
     return merged
 
 
@@ -123,9 +168,13 @@ def public_view(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         "click_preview_enabled": bool(cfg.get("click_preview_enabled", True)),
         "list_mode": cfg.get("list_mode") or "list",
         "browse_mode": cfg.get("browse_mode") or "tree",
+        "photo_group": cfg.get("photo_group") if cfg.get("photo_group") in {"date", "dir"} else "date",
+        "photo_size": cfg.get("photo_size") if cfg.get("photo_size") in {"small", "medium", "large"} else "small",
         "sync_enabled": bool(cfg.get("sync_enabled", True)),
         "sync_interval_min": int(cfg.get("sync_interval_min") or 30),
+        "api_log_enabled": bool(cfg.get("api_log_enabled", True)),
         "site_password_set": bool(cfg.get("site_password")),
+        "theme": normalize_theme(cfg.get("theme")),
     }
 
 

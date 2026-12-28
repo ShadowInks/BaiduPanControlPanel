@@ -14,6 +14,40 @@ SORT_FIELDS = {
     "ctime": "ctime",
     "category": "category",
 }
+VIDEO_EXTS = {
+    "mp4", "mkv", "mov", "avi", "wmv", "flv", "f4v", "webm", "ts", "mts", "m2ts", "m4v", "3gp", "insv", "lrv",
+}
+IMAGE_EXTS = {
+    "jpg", "jpeg", "png", "gif", "webp", "bmp", "jfif", "ico",
+    "heic", "heif", "hif", "livp", "avif", "tif", "tiff", "svg",
+    "arw", "nef", "cr2", "cr3", "dng", "raf", "orf", "rw2", "raw",
+}
+AUDIO_EXTS = {"mp3", "flac", "wav", "aac", "m4a", "ogg", "wma"}
+
+
+def effective_category(ext: str, category: int) -> int:
+    low = (ext or "").lower()
+    if low in VIDEO_EXTS:
+        return 1
+    if low in AUDIO_EXTS:
+        return 2
+    if low in IMAGE_EXTS:
+        return 3
+    return int(category or 6)
+
+
+def _effective_category_sql(prefix: str = "") -> str:
+    ext_col = f"{prefix}ext"
+    cat_col = f"{prefix}category"
+    videos = ",".join(f"'{ext}'" for ext in sorted(VIDEO_EXTS))
+    audios = ",".join(f"'{ext}'" for ext in sorted(AUDIO_EXTS))
+    images = ",".join(f"'{ext}'" for ext in sorted(IMAGE_EXTS))
+    return (
+        f"CASE WHEN lower({ext_col}) IN ({videos}) THEN 1 "
+        f"WHEN lower({ext_col}) IN ({audios}) THEN 2 "
+        f"WHEN lower({ext_col}) IN ({images}) THEN 3 "
+        f"ELSE {cat_col} END"
+    )
 
 
 def official_url(path: str, isdir: bool = True) -> str:
@@ -27,6 +61,8 @@ def _row_item(row: Any, isdir: int | None = None) -> dict[str, Any]:
     item = dict(row)
     flag = int(item.get("isdir") if isdir is None else isdir)
     item["isdir"] = flag
+    if not flag:
+        item["category"] = effective_category(str(item.get("ext") or ""), int(item.get("category") or 6))
     item["category_name"] = "文件夹" if flag else CATEGORY_NAMES.get(int(item.get("category") or 6), "其他")
     item["official_url"] = official_url(item["path"], bool(flag))
     if flag:
@@ -90,12 +126,14 @@ def get_item(path: str) -> dict[str, Any] | None:
 def _order_sql(sort_col: str, direction: str) -> str:
     if sort_col == "name":
         return f"name COLLATE NOCASE {direction}, name ASC"
+    if sort_col == "category":
+        return f"{_effective_category_sql()} {direction}, lower(ext) ASC, name COLLATE NOCASE ASC"
     return f"{sort_col} {direction}, name COLLATE NOCASE ASC"
 
 
 def _focus_offset(conn: Any, path: str, focus: str, page_size: int, dir_sort: str, file_sort: str, direction: str, dir_total: int) -> int | None:
     row = conn.execute(
-        "SELECT path, name, parent, isdir, size, category, ctime, mtime FROM files WHERE path=?",
+        "SELECT path, name, parent, isdir, size, category, ext, ctime, mtime FROM files WHERE path=?",
         (focus,),
     ).fetchone()
     if not row or row["parent"] != path:
@@ -105,7 +143,12 @@ def _focus_offset(conn: Any, path: str, focus: str, page_size: int, dir_sort: st
         row = {"isdir": 1, "name": stats["name"], "size": stats["size"], "mtime": stats["mtime"], "category": 6, "ctime": 0}
     isdir = int(row["isdir"] or 0)
     sort_col = dir_sort if isdir else file_sort
-    value = (row["name"] or "") if sort_col == "name" else int(row[sort_col] or 0)
+    if sort_col == "name":
+        value = row["name"] or ""
+    elif sort_col == "category" and not isdir:
+        value = effective_category(str(row["ext"] or ""), int(row["category"] or 6))
+    else:
+        value = int(row[sort_col] or 0)
     cmp = ">" if direction == "DESC" else "<"
     if isdir:
         if sort_col == "name":
@@ -126,8 +169,9 @@ def _focus_offset(conn: Any, path: str, focus: str, page_size: int, dir_sort: st
                 (path, value),
             ).fetchone()["n"]
         else:
+            sort_expr = _effective_category_sql() if sort_col == "category" else sort_col
             before = conn.execute(
-                f"SELECT COUNT(*) AS n FROM files WHERE parent=? AND isdir=0 AND {sort_col} {cmp} ?",
+                f"SELECT COUNT(*) AS n FROM files WHERE parent=? AND isdir=0 AND {sort_expr} {cmp} ?",
                 (path, value),
             ).fetchone()["n"]
         index = dir_total + int(before or 0)
@@ -341,7 +385,7 @@ def search_local(
         f"""
         SELECT {select_cols}
         FROM {table} WHERE {where}
-        ORDER BY {sort_col} {direction}, {name_col} ASC
+        ORDER BY {(_effective_category_sql("files.") if sort == "category" and use_fts else (_effective_category_sql() if sort == "category" else sort_col))} {direction}, {("lower(files.ext)" if sort == "category" and use_fts else ("lower(ext)" if sort == "category" else name_col))} ASC, {name_col} ASC
         LIMIT ? OFFSET ?
         """,
         [*params, max(1, limit), max(0, offset)],

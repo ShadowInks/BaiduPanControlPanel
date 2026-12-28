@@ -61,6 +61,23 @@ def test_demo_analysis_flow():
     settings = client.post("/api/settings", json={"list_preview_enabled": True, "click_preview_enabled": False}).json()
     assert settings["settings"]["list_preview_enabled"] is True
     assert settings["settings"]["click_preview_enabled"] is False
+    assert settings["settings"]["theme"] == "qianning"
+    themed = client.post("/api/settings", json={"theme": "bowu"}).json()
+    assert themed["settings"]["theme"] == "bowu"
+    muted = client.post("/api/settings", json={"theme": "mufen"}).json()
+    assert muted["settings"]["theme"] == "mufen"
+    added = client.post("/api/settings", json={"theme": "songyan"}).json()
+    assert added["settings"]["theme"] == "songyan"
+    prefs = client.post("/api/settings", json={"list_mode": "large", "browse_mode": "folder", "page_size": 50, "photo_group": "dir", "photo_size": "medium"}).json()
+    assert prefs["settings"]["list_mode"] == "large"
+    assert prefs["settings"]["browse_mode"] == "folder"
+    assert prefs["settings"]["page_size"] == 50
+    assert prefs["settings"]["photo_group"] == "dir"
+    assert prefs["settings"]["photo_size"] == "medium"
+    client.post("/api/settings", json={"list_mode": "list", "browse_mode": "tree", "page_size": 100, "photo_group": "date", "photo_size": "small"})
+    bad = client.post("/api/settings", json={"theme": "not-a-theme"})
+    assert bad.status_code == 400
+    client.post("/api/settings", json={"theme": "qianning"})
 
     download = client.get("/api/download", params={"fs_id": item["fs_id"]})
     assert download.status_code == 400
@@ -207,6 +224,11 @@ def test_security_hardening_and_redaction(monkeypatch):
     assert img_resp.status_code == 200
     assert img_resp.headers.get("content-disposition", "").startswith("inline;")
     assert img_resp.headers.get("content-type", "").startswith("image/jpeg")
+    assert img_resp.headers.get("cache-control") == "private, max-age=600"
+
+    prefetch_resp = client.get("/api/preview/file", params={"fs_id": 2, "prefetch": 1})
+    assert prefetch_resp.status_code == 200
+    assert prefetch_resp.headers.get("content-type", "").startswith("image/jpeg")
 
 
 def test_ip_ban_blocks_whole_site_and_escalates(monkeypatch):

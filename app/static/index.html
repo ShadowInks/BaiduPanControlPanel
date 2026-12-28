@@ -1,9 +1,17 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="qianning">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>百度网盘控制台</title>
+  <script>
+    (function () {
+      var fallback = "qianning";
+      var theme = fallback;
+      try { theme = localStorage.getItem("pan.theme") || fallback; } catch (err) {}
+      document.documentElement.setAttribute("data-theme", theme);
+    })();
+  </script>
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
@@ -12,7 +20,7 @@
       <div class="logo">PAN</div>
       <div>
         <strong>百度网盘控制台</strong>
-        <span class="brand-sub">浏览<br />搜索<br />占用分析</span>
+        <span class="brand-sub">浏览 搜索 分析</span>
       </div>
     </div>
     <nav>
@@ -30,6 +38,7 @@
       <button data-view="clean" class="nav-btn">清理建议</button>
       <div class="nav-group">系统</div>
       <button data-view="logs" class="nav-btn">操作日志</button>
+      <button data-view="apiLogs" class="nav-btn">接口日志</button>
       <button data-view="settings" class="nav-btn">设置</button>
     </nav>
     <div class="side-foot">
@@ -234,6 +243,29 @@
       </article>
     </section>
 
+    <section id="view-apiLogs" class="view hidden">
+      <article class="card">
+        <div class="api-log-summary" id="apiLogSummary"></div>
+        <div class="row">
+          <select id="apiLogSource">
+            <option value="">全部接口</option>
+            <option value="local">本站接口</option>
+            <option value="baidu">百度接口</option>
+          </select>
+          <select id="apiLogStatus">
+            <option value="">全部状态</option>
+            <option value="ok">成功</option>
+            <option value="fail">失败</option>
+          </select>
+          <input id="apiLogQuery" type="search" placeholder="筛选路径、接口名或请求 ID" />
+          <label class="inline nowrap">最短耗时 <input id="apiLogMinMs" type="number" min="0" step="10" value="0" /> ms</label>
+          <button id="btnApiLogRefresh">刷新</button>
+        </div>
+        <p id="apiLogHint" class="muted"></p>
+        <div id="apiLogList" class="api-log-list"></div>
+      </article>
+    </section>
+
     <section id="view-settings" class="view hidden">
       <article class="card">
         <h2>浏览与同步</h2>
@@ -253,6 +285,11 @@
             <option value="folder">分层进入</option>
           </select>
         </label>
+        <div>
+          <div class="muted">界面主题</div>
+          <div class="theme-picker" id="themePicker" role="listbox" aria-label="界面主题"></div>
+        </div>
+        <label class="inline"><input id="setApiLog" type="checkbox" checked /> 记录接口请求、回包和耗时</label>
         <label class="inline"><input id="setSync" type="checkbox" checked /> 首次全量扫描后定时增量更新</label>
         <label>增量间隔（分钟）<input id="setSyncMin" type="number" min="5" value="30" /></label>
         <div class="row">
@@ -420,8 +457,20 @@
         <button id="btnClosePreview">关闭</button>
       </div>
       <div id="previewMeta" class="preview-meta"></div>
-      <div id="previewBody" class="preview-body"></div>
+      <div id="previewFrame" class="preview-frame">
+        <button type="button" id="btnPrevPreviewSide" class="preview-nav preview-nav-prev hidden" aria-label="上一张" title="上一张">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.7 5.3a1 1 0 0 1 0 1.4L9.4 12l5.3 5.3a1 1 0 1 1-1.4 1.4l-6-6a1 1 0 0 1 0-1.4l6-6a1 1 0 0 1 1.4 0Z"/></svg>
+        </button>
+        <div id="previewBody" class="preview-body"></div>
+        <button type="button" id="btnNextPreviewSide" class="preview-nav preview-nav-next hidden" aria-label="下一张" title="下一张">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.3 5.3a1 1 0 0 1 1.4 0l6 6a1 1 0 0 1 0 1.4l-6 6a1 1 0 1 1-1.4-1.4L14.6 12 9.3 6.7a1 1 0 0 1 0-1.4Z"/></svg>
+        </button>
+      </div>
     </div>
+  </div>
+
+  <div id="fileOpMask" class="modal hidden">
+    <div class="modal-card file-op-card" id="fileOpCard" role="dialog" aria-modal="true"></div>
   </div>
 
   <div id="toast" class="toast hidden"></div>
