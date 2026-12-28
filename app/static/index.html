@@ -96,6 +96,7 @@
           </div>
           <div class="toolbar-group">
             <a id="fileOfficial" class="btn" href="#" target="_blank" rel="noreferrer">打开官方页面</a>
+            <button id="btnRefreshDir">刷新当前目录</button>
             <button id="btnFavCurrent">收藏当前目录</button>
             <button id="btnCopyPath">复制路径</button>
             <button id="btnDownloadSel">下载所选</button>
@@ -309,6 +310,7 @@
         </div>
         <label class="inline"><input id="setApiLog" type="checkbox" checked /> 记录接口请求、回包和耗时</label>
         <label class="inline"><input id="setSync" type="checkbox" checked /> 首次全量扫描后定时增量更新</label>
+        <label class="inline"><input id="setBrowseSilentSync" type="checkbox" checked /> 浏览目录时后台静默校验（10 分钟冷却）</label>
         <label>增量间隔（分钟）<input id="setSyncMin" type="number" min="5" value="30" /></label>
         <div class="row">
           <button id="btnSaveSettings" class="primary">保存设置</button>

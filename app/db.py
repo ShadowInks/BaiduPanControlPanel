@@ -104,6 +104,18 @@ CREATE TABLE IF NOT EXISTS photo_meta (
   fs_id INTEGER PRIMARY KEY,
   date_taken INTEGER
 );
+
+CREATE TABLE IF NOT EXISTS dir_sync_state (
+  path TEXT PRIMARY KEY,
+  fs_id INTEGER NOT NULL DEFAULT 0,
+  remote_mtime INTEGER NOT NULL DEFAULT 0,
+  dir_empty INTEGER NOT NULL DEFAULT 0,
+  last_synced_at INTEGER NOT NULL DEFAULT 0,
+  dirty INTEGER NOT NULL DEFAULT 0,
+  priority INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_dir_sync_dirty ON dir_sync_state(dirty DESC, priority DESC, last_synced_at ASC);
+CREATE INDEX IF NOT EXISTS idx_dir_sync_last ON dir_sync_state(last_synced_at ASC);
 """
 
 _search_ready = False
@@ -246,6 +258,7 @@ def reset_index() -> None:
     with tx() as conn:
         conn.execute("DELETE FROM files")
         conn.execute("DELETE FROM dir_stats")
+        conn.execute("DELETE FROM dir_sync_state")
         conn.execute("DELETE FROM scan_queue")
         conn.execute("DELETE FROM kv WHERE k LIKE 'scan.%' OR k LIKE 'cache.%'")
         try:
@@ -413,14 +426,23 @@ def rebuild_dir_stats() -> None:
     gc.collect()
 
 
+def normalize_dir_path(path: str) -> str:
+    text = (path or "/").strip()
+    if not text or text == "/":
+        return "/"
+    return "/" + text.strip("/")
+
+
 def delete_paths(paths: list[str], rebuild: bool = True) -> int:
     if not paths:
         return 0
-    conn = connect()
     removed = 0
     with tx() as c:
-        for path in paths:
-            like = path.rstrip("/") + "/%"
+        for raw_path in paths:
+            path = normalize_dir_path(raw_path)
+            if path == "/":
+                continue
+            like = path + "/%"
             stale = c.execute("SELECT fs_id FROM files WHERE path=? OR path LIKE ?", (path, like)).fetchall()
             for old in stale:
                 try:
@@ -430,6 +452,7 @@ def delete_paths(paths: list[str], rebuild: bool = True) -> int:
             cur = c.execute("DELETE FROM files WHERE path=? OR path LIKE ?", (path, like))
             removed += cur.rowcount
             c.execute("DELETE FROM dir_stats WHERE path=? OR path LIKE ?", (path, like))
+            c.execute("DELETE FROM dir_sync_state WHERE path=? OR path LIKE ?", (path, like))
     if rebuild:
         rebuild_dir_stats()
         invalidate_analysis_cache()
@@ -441,27 +464,361 @@ def invalidate_analysis_cache() -> None:
         conn.execute("DELETE FROM kv WHERE k LIKE 'cache.%'")
 
 
-def rewrite_path(old: str, new: str) -> int:
-    if not old or not new or old == new:
+def rewrite_path(old: str, new: str, rebuild: bool = True) -> int:
+    old = normalize_dir_path(old)
+    new = normalize_dir_path(new)
+    if not old or not new or old == new or old == "/" or new == "/":
         return 0
-    like = old.rstrip("/") + "/%"
-    rows = connect().execute(
-        "SELECT fs_id, path FROM files WHERE path=? OR path LIKE ?",
-        (old, like),
-    ).fetchall()
+    if new.startswith(old + "/"):
+        return 0
+    old_like = old + "/%"
+    new_like = new + "/%"
     changed = 0
     with tx() as c:
+        rows = c.execute(
+            "SELECT fs_id, path FROM files WHERE path=? OR path LIKE ?",
+            (old, old_like),
+        ).fetchall()
+        moving_ids = {int(r["fs_id"]) for r in rows}
+        conflicts = c.execute(
+            "SELECT fs_id FROM files WHERE path=? OR path LIKE ?",
+            (new, new_like),
+        ).fetchall()
+        for conflict in conflicts:
+            cid = int(conflict["fs_id"])
+            if cid in moving_ids:
+                continue
+            try:
+                c.execute("DELETE FROM files_fts WHERE rowid=?", (cid,))
+            except sqlite3.OperationalError:
+                pass
+            c.execute("DELETE FROM files WHERE fs_id=?", (cid,))
+
         for row in rows:
             path = row["path"]
             updated = new + path[len(old):]
+            uname = name_of(updated)
+            uparent = parent_of(updated)
             c.execute(
                 "UPDATE files SET path=?, name=?, parent=? WHERE fs_id=?",
-                (updated, name_of(updated), parent_of(updated), row["fs_id"]),
+                (updated, uname, uparent, row["fs_id"]),
             )
-            _fts_replace(c, int(row["fs_id"]), name_of(updated), updated)
+            _fts_replace(c, int(row["fs_id"]), uname, updated)
             changed += 1
-        c.execute("UPDATE favorites SET path=?, name=? WHERE path=?", (new, name_of(new), old))
-        c.execute("UPDATE recents SET path=?, name=? WHERE path=?", (new, name_of(new), old))
-    rebuild_dir_stats()
-    invalidate_analysis_cache()
+
+        # 同步迁移 dir_stats 子树（保留已统计的大小/文件数）
+        old_stats = c.execute(
+            "SELECT path, size, file_count, dir_count, mtime FROM dir_stats WHERE path=? OR path LIKE ?",
+            (old, old_like),
+        ).fetchall()
+        c.execute("DELETE FROM dir_stats WHERE path=? OR path LIKE ?", (new, new_like))
+        c.execute("DELETE FROM dir_stats WHERE path=? OR path LIKE ?", (old, old_like))
+        for st in old_stats:
+            updated = new + st["path"][len(old):]
+            c.execute(
+                """
+                INSERT OR REPLACE INTO dir_stats(path, name, parent, size, file_count, dir_count, mtime)
+                VALUES(?, ?, ?, ?, ?, ?, ?)
+                """,
+                (updated, name_of(updated), parent_of(updated), st["size"], st["file_count"], st["dir_count"], st["mtime"]),
+            )
+
+        # 同步迁移 dir_sync_state 子树
+        old_sync = c.execute(
+            """
+            SELECT path, fs_id, remote_mtime, dir_empty, last_synced_at, dirty, priority
+            FROM dir_sync_state WHERE path=? OR path LIKE ?
+            """,
+            (old, old_like),
+        ).fetchall()
+        c.execute("DELETE FROM dir_sync_state WHERE path=? OR path LIKE ?", (new, new_like))
+        c.execute("DELETE FROM dir_sync_state WHERE path=? OR path LIKE ?", (old, old_like))
+        for ds in old_sync:
+            updated = new + ds["path"][len(old):]
+            c.execute(
+                """
+                INSERT OR REPLACE INTO dir_sync_state(path, fs_id, remote_mtime, dir_empty, last_synced_at, dirty, priority)
+                VALUES(?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    updated,
+                    ds["fs_id"],
+                    ds["remote_mtime"],
+                    ds["dir_empty"],
+                    ds["last_synced_at"],
+                    ds["dirty"],
+                    ds["priority"],
+                ),
+            )
+
+        # 同步迁移收藏夹和最近访问（含子路径）
+        for table, ts_col in (("favorites", "added_at"), ("recents", "visited_at")):
+            matched = c.execute(
+                f"SELECT path, isdir, {ts_col} FROM {table} WHERE path=? OR path LIKE ?",
+                (old, old_like),
+            ).fetchall()
+            if matched:
+                c.execute(f"DELETE FROM {table} WHERE path=? OR path LIKE ?", (old, old_like))
+                for m in matched:
+                    updated = new + m["path"][len(old):]
+                    c.execute(
+                        f"INSERT OR REPLACE INTO {table}(path, name, isdir, {ts_col}) VALUES(?, ?, ?, ?)",
+                        (updated, name_of(updated), m["isdir"], m[ts_col]),
+                    )
+    if rebuild:
+        rebuild_dir_stats()
+        invalidate_analysis_cache()
     return changed
+
+
+def ensure_dir_stats_rows(entries: Iterable[dict[str, Any]]) -> None:
+    rows = [e for e in entries if int(e.get("isdir") or 0) == 1 and e.get("path")]
+    if not rows:
+        return
+    with tx() as c:
+        for row in rows:
+            path = normalize_dir_path(row["path"])
+            c.execute(
+                """
+                INSERT OR IGNORE INTO dir_stats(path, name, parent, size, file_count, dir_count, mtime)
+                VALUES(?, ?, ?, 0, 0, 0, ?)
+                """,
+                (path, name_of(path), parent_of(path), int(row.get("mtime") or 0)),
+            )
+
+
+def refresh_dir_stats_ancestors(paths: Iterable[str]) -> None:
+    """增量刷新指定目录及其所有祖先目录到根目录的 dir_stats，避免全表扫描。"""
+    targets: set[str] = set()
+    for raw in paths:
+        cur = normalize_dir_path(raw)
+        while cur:
+            targets.add(cur)
+            if cur == "/":
+                break
+            cur = parent_of(cur)
+    if not targets:
+        return
+    ordered = sorted(targets, key=lambda p: (0 if p == "/" else p.count("/"), p), reverse=True)
+    with tx() as c:
+        for cur in ordered:
+            file_row = c.execute(
+                "SELECT mtime FROM files WHERE path=? AND isdir=1",
+                (cur,),
+            ).fetchone()
+            df = c.execute(
+                "SELECT COUNT(*) AS n, COALESCE(SUM(size),0) AS s, COALESCE(MAX(mtime),0) AS m FROM files WHERE parent=? AND isdir=0",
+                (cur,),
+            ).fetchone()
+            dd = c.execute(
+                "SELECT COUNT(*) AS dc, COALESCE(SUM(file_count),0) AS fc, COALESCE(SUM(size),0) AS s, COALESCE(MAX(mtime),0) AS m FROM dir_stats WHERE parent=?",
+                (cur,),
+            ).fetchone()
+            f_cnt = int(df["n"] or 0)
+            d_cnt = int(dd["dc"] or 0)
+            if cur != "/" and file_row is None and f_cnt == 0 and d_cnt == 0:
+                c.execute("DELETE FROM dir_stats WHERE path=?", (cur,))
+                continue
+            own_mtime = int(file_row["mtime"] or 0) if file_row else 0
+            total_size = int(df["s"] or 0) + int(dd["s"] or 0)
+            total_files = f_cnt + int(dd["fc"] or 0)
+            max_mtime = max(own_mtime, int(df["m"] or 0), int(dd["m"] or 0))
+            c.execute(
+                """
+                INSERT INTO dir_stats(path, name, parent, size, file_count, dir_count, mtime)
+                VALUES(?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(path) DO UPDATE SET
+                  name=excluded.name,
+                  parent=excluded.parent,
+                  size=excluded.size,
+                  file_count=excluded.file_count,
+                  dir_count=excluded.dir_count,
+                  mtime=excluded.mtime
+                """,
+                (cur, name_of(cur), parent_of(cur), total_size, total_files, d_cnt, max_mtime),
+            )
+
+
+def mark_dir_dirty(path: str, priority: int = 10) -> None:
+    norm = normalize_dir_path(path)
+    with tx() as c:
+        c.execute(
+            """
+            INSERT INTO dir_sync_state(path, dirty, priority)
+            VALUES(?, 1, ?)
+            ON CONFLICT(path) DO UPDATE SET
+              dirty=1,
+              priority=MAX(dir_sync_state.priority, excluded.priority)
+            """,
+            (norm, int(priority)),
+        )
+
+
+def mark_dirs_dirty(paths: Iterable[str], priority: int = 10) -> None:
+    unique = {normalize_dir_path(p) for p in paths if p}
+    if not unique:
+        return
+    with tx() as c:
+        c.executemany(
+            """
+            INSERT INTO dir_sync_state(path, dirty, priority)
+            VALUES(?, 1, ?)
+            ON CONFLICT(path) DO UPDATE SET
+              dirty=1,
+              priority=MAX(dir_sync_state.priority, excluded.priority)
+            """,
+            [(p, int(priority)) for p in unique],
+        )
+
+
+def touch_dir_sync(
+    path: str,
+    *,
+    synced_at: int,
+    fs_id: int | None = None,
+    remote_mtime: int | None = None,
+    dir_empty: int | None = None,
+    clear_dirty: bool = True,
+) -> None:
+    norm = normalize_dir_path(path)
+    with tx() as c:
+        existing = c.execute(
+            "SELECT fs_id, remote_mtime, dir_empty, dirty, priority FROM dir_sync_state WHERE path=?",
+            (norm,),
+        ).fetchone()
+        new_fs_id = int(fs_id) if fs_id is not None else (int(existing["fs_id"]) if existing else 0)
+        new_mtime = int(remote_mtime) if remote_mtime is not None else (int(existing["remote_mtime"]) if existing else 0)
+        new_empty = int(dir_empty) if dir_empty is not None else (int(existing["dir_empty"]) if existing else 0)
+        new_dirty = 0 if clear_dirty else (int(existing["dirty"]) if existing else 0)
+        new_prio = 0 if clear_dirty else (int(existing["priority"]) if existing else 0)
+        c.execute(
+            """
+            INSERT INTO dir_sync_state(path, fs_id, remote_mtime, dir_empty, last_synced_at, dirty, priority)
+            VALUES(?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(path) DO UPDATE SET
+              fs_id=excluded.fs_id,
+              remote_mtime=excluded.remote_mtime,
+              dir_empty=excluded.dir_empty,
+              last_synced_at=excluded.last_synced_at,
+              dirty=excluded.dirty,
+              priority=excluded.priority
+            """,
+            (norm, new_fs_id, new_mtime, new_empty, int(synced_at), new_dirty, new_prio),
+        )
+
+
+def update_child_dir_sync_meta(rows: Iterable[dict[str, Any]], now: int) -> None:
+    """父目录对账时更新直接子目录的远端元数据；若远端 mtime 推进或变为非空/空状态变化，自动标脏。"""
+    items = list(rows)
+    if not items:
+        return
+    with tx() as c:
+        for item in items:
+            path = normalize_dir_path(item["path"])
+            fs_id = int(item.get("fs_id") or 0)
+            remote_mtime = int(item.get("remote_mtime") or 0)
+            dir_empty = int(item.get("dir_empty") or 0)
+            has_local_children = bool(item.get("has_local_children"))
+            existing = c.execute(
+                "SELECT fs_id, remote_mtime, dir_empty, last_synced_at, dirty, priority FROM dir_sync_state WHERE path=?",
+                (path,),
+            ).fetchone()
+            last_synced = int(existing["last_synced_at"]) if existing else 0
+            dirty = int(existing["dirty"]) if existing else 0
+            priority = int(existing["priority"]) if existing else 0
+            prev_mtime = int(existing["remote_mtime"]) if existing else 0
+            if dir_empty == 1 and not has_local_children:
+                # 远端和本地都确认是空目录，直接剪枝免一次 list_dir
+                last_synced = max(last_synced, int(now))
+                dirty = 0
+                priority = 0
+            elif dir_empty == 1 and has_local_children:
+                # 远端已变空但本地仍有残留子项，高优标脏清理
+                dirty = 1
+                priority = max(priority, 35)
+            elif prev_mtime > 0 and remote_mtime > prev_mtime:
+                # 远端目录修改时间推进，高优标脏对账
+                dirty = 1
+                priority = max(priority, 35)
+            c.execute(
+                """
+                INSERT INTO dir_sync_state(path, fs_id, remote_mtime, dir_empty, last_synced_at, dirty, priority)
+                VALUES(?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(path) DO UPDATE SET
+                  fs_id=excluded.fs_id,
+                  remote_mtime=excluded.remote_mtime,
+                  dir_empty=excluded.dir_empty,
+                  last_synced_at=excluded.last_synced_at,
+                  dirty=excluded.dirty,
+                  priority=excluded.priority
+                """,
+                (path, fs_id, remote_mtime, dir_empty, last_synced, dirty, priority),
+            )
+
+
+def get_dir_sync_state(path: str) -> dict[str, Any] | None:
+    norm = normalize_dir_path(path)
+    row = connect().execute("SELECT * FROM dir_sync_state WHERE path=?", (norm,)).fetchone()
+    return dict(row) if row else None
+
+
+def seed_dir_sync_state() -> None:
+    with tx() as c:
+        c.execute("INSERT OR IGNORE INTO dir_sync_state(path) VALUES('/')")
+        c.execute("INSERT OR IGNORE INTO dir_sync_state(path) SELECT path FROM dir_stats")
+        c.execute(
+            """
+            DELETE FROM dir_sync_state
+            WHERE path != '/'
+              AND dirty = 0
+              AND path NOT IN (SELECT path FROM dir_stats)
+            """
+        )
+
+
+def pick_dirty_dirs(limit: int) -> list[str]:
+    if limit <= 0:
+        return []
+    rows = connect().execute(
+        """
+        SELECT path FROM dir_sync_state
+        WHERE dirty = 1
+        ORDER BY priority DESC, last_synced_at ASC, path ASC
+        LIMIT ?
+        """,
+        (int(limit),),
+    ).fetchall()
+    return [r["path"] for r in rows]
+
+
+def pick_shallow_stale_dirs(stale_before: int, limit: int) -> list[str]:
+    if limit <= 0:
+        return []
+    rows = connect().execute(
+        """
+        SELECT d.path
+        FROM dir_stats d
+        LEFT JOIN dir_sync_state s ON s.path = d.path
+        WHERE d.parent = '/'
+          AND COALESCE(s.last_synced_at, 0) < ?
+        ORDER BY COALESCE(s.last_synced_at, 0) ASC, d.path ASC
+        LIMIT ?
+        """,
+        (int(stale_before), int(limit)),
+    ).fetchall()
+    return [r["path"] for r in rows]
+
+
+def pick_stale_dirs(limit: int) -> list[str]:
+    if limit <= 0:
+        return []
+    rows = connect().execute(
+        """
+        SELECT path FROM dir_sync_state
+        WHERE dirty = 0
+        ORDER BY last_synced_at ASC, path ASC
+        LIMIT ?
+        """,
+        (int(limit),),
+    ).fetchall()
+    return [r["path"] for r in rows]

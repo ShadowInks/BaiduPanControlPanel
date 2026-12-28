@@ -1125,6 +1125,7 @@ function applySettings(auth) {
     browse_mode: auth.browse_mode || "tree",
     sync_enabled: auth.sync_enabled !== false,
     sync_interval_min: auth.sync_interval_min || 30,
+    browse_silent_sync: auth.browse_silent_sync !== false,
     api_log_enabled: auth.api_log_enabled !== false,
     theme: THEME_IDS.includes(auth.theme) ? auth.theme : "qianning",
   };
@@ -2846,8 +2847,64 @@ async function takePrefetch(bucket, key, loader) {
   return loader();
 }
 
-function browseUrl(path, offset, limit, sort, order, focus) {
-  return `/api/browse?path=${encodeURIComponent(path)}&offset=${offset}&limit=${limit}&sort=${sort}&order=${order}&focus=${encodeURIComponent(focus || "")}`;
+function browseUrl(path, offset, limit, sort, order, focus, noSync = false) {
+  return `/api/browse?path=${encodeURIComponent(path)}&offset=${offset}&limit=${limit}&sort=${sort}&order=${order}&focus=${encodeURIComponent(focus || "")}${noSync ? "&no_sync=1" : ""}`;
+}
+
+async function refreshTreeBranch(path, forceRebuild = false) {
+  if (state.settings.browse_mode !== "tree") return;
+  try {
+    if (forceRebuild || !state.treeReady) {
+      state.treeReady = false;
+      await expandTreeTo(path);
+      return;
+    }
+    const container = findTreeChildren(path);
+    if (container && container.dataset.loaded === "1") {
+      await loadTreeNodes(path, container);
+      highlightTree(state.filePath);
+    }
+  } catch {}
+}
+
+function clearSilentSyncTimer() {
+  if (state.silentSyncTimer) {
+    clearTimeout(state.silentSyncTimer);
+    state.silentSyncTimer = null;
+  }
+}
+
+function scheduleSilentDirCheck(targetPath, attempt = 0) {
+  clearSilentSyncTimer();
+  const delay = attempt === 0 ? 1200 : 1500;
+  state.silentSyncTimer = setTimeout(async () => {
+    state.silentSyncTimer = null;
+    if (state.view !== "files" || state.filePath !== targetPath) return;
+    try {
+      const res = await api(`/api/sync/dir-status?path=${encodeURIComponent(targetPath)}`);
+      if (state.view !== "files" || state.filePath !== targetPath) return;
+      if (res.status === "running" && attempt < 2) {
+        scheduleSilentDirCheck(targetPath, attempt + 1);
+        return;
+      }
+      if (!res.updated) return;
+      if (res.dir_missing && res.redirect_path) {
+        state.filePath = res.redirect_path;
+        state.fileSelected.clear();
+        await refreshTreeBranch(state.filePath, true);
+        await loadFiles(true, { noSync: true });
+        toast(`当前目录在网盘已变更，已定位到 ${state.filePath}`);
+        return;
+      }
+      if (state.fileSelected.size > 0) {
+        toast("检测到当前目录有更新，可点击「刷新当前目录」同步");
+        return;
+      }
+      await refreshTreeBranch(targetPath, false);
+      await loadFiles(true, { noSync: true });
+      toast("检测到当前目录有更新，已自动刷新");
+    } catch {}
+  }, delay);
 }
 
 function prefetchNextFiles(hasMore) {
@@ -2883,11 +2940,12 @@ async function loadFiles(reset, options = {}) {
   $("fileTree").classList.toggle("hidden", state.settings.browse_mode !== "tree");
   const treeTask = reset && state.settings.browse_mode === "tree" ? expandTreeTo(state.filePath) : Promise.resolve();
   const focus = options.focus || "";
+  const noSync = !!options.noSync;
   const offset = reset && !focus ? 0 : state.fileOffset;
   const key = prefetchKey([state.filePath, offset, limit, sort, order, focus]);
   const cached = !reset && !focus && state.prefetch.files && state.prefetch.files.key === key && state.prefetch.files.data;
   if (!cached) $("fileHint").textContent = `正在加载 ${state.filePath} …`;
-  const data = await takePrefetch("files", key, () => api(browseUrl(state.filePath, offset, limit, sort, order, focus)));
+  const data = await takePrefetch("files", key, () => api(browseUrl(state.filePath, offset, limit, sort, order, focus, noSync)));
   if (token !== state.fileLoadToken) return;
   const incoming = data.items || [];
   if (focus) {
@@ -2908,6 +2966,11 @@ async function loadFiles(reset, options = {}) {
   prefetchNextFiles(!!data.has_more);
   treeTask.catch(() => {});
   saveBrowseSession();
+  if (reset && !noSync && data.silent_check) {
+    scheduleSilentDirCheck(state.filePath);
+  } else if (reset) {
+    clearSilentSyncTimer();
+  }
   api("/api/recents", { method: "POST", body: JSON.stringify({ path: state.filePath, name: state.filePath.split("/").pop() || "/", isdir: true }) })
     .then(() => loadQuickLists())
     .catch(() => {});
@@ -3022,6 +3085,7 @@ async function loadSettings() {
   renderThemePicker();
   applyTheme(state.settings.theme);
   $("setSync").checked = !!state.settings.sync_enabled;
+  if ($("setBrowseSilentSync")) $("setBrowseSilentSync").checked = state.settings.browse_silent_sync !== false;
   $("setSyncMin").value = state.settings.sync_interval_min;
   if ($("setApiLog")) $("setApiLog").checked = state.settings.api_log_enabled !== false;
   const sync = await api("/api/sync/status");
@@ -3162,6 +3226,7 @@ $("btnSaveSettings").onclick = async () => {
       list_mode: $("setListMode").value,
       browse_mode: $("setBrowseMode").value,
       sync_enabled: $("setSync").checked,
+      browse_silent_sync: $("setBrowseSilentSync") ? $("setBrowseSilentSync").checked : true,
       sync_interval_min: Number($("setSyncMin").value || 30),
       api_log_enabled: $("setApiLog") ? $("setApiLog").checked : true,
       theme: state.settings.theme || "qianning",
@@ -3774,6 +3839,32 @@ $("btnClearRecents").onclick = async () => {
     await loadQuickLists();
   } catch (err) {
     toast(err.message);
+  }
+};
+$("btnRefreshDir").onclick = async () => {
+  const btn = $("btnRefreshDir");
+  const target = state.filePath || "/";
+  const original = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "正在刷新…";
+  clearSilentSyncTimer();
+  try {
+    const data = await api("/api/sync/dir", { method: "POST", body: JSON.stringify({ path: target }) });
+    if (data.dir_missing && data.redirect_path) {
+      state.filePath = data.redirect_path;
+      state.fileSelected.clear();
+      await refreshTreeBranch(state.filePath, true);
+      await loadFiles(true, { noSync: true });
+    } else if (data.changed || data.removed || data.moved) {
+      await refreshTreeBranch(target, false);
+      await loadFiles(true, { noSync: true });
+    }
+    toast(data.message || "当前目录已是最新");
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = original;
   }
 };
 $("btnFavCurrent").onclick = async () => {

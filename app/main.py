@@ -295,6 +295,7 @@ class SettingsIn(BaseModel):
     photo_size: str | None = None
     sync_enabled: bool | None = None
     sync_interval_min: int | None = None
+    browse_silent_sync: bool | None = None
     api_log_enabled: bool | None = None
     site_password: str | None = None
     theme: str | None = None
@@ -335,6 +336,11 @@ class RecentIn(BaseModel):
 
 class RecycleIn(BaseModel):
     fs_ids: list[int] = Field(default_factory=list)
+
+
+class SyncDirIn(BaseModel):
+    path: str = "/"
+    recursive: bool = False
 
 
 class ClientLogIn(BaseModel):
@@ -1011,19 +1017,26 @@ def api_browse(
     sort: str = "name",
     order: str = "asc",
     focus: str = "",
+    no_sync: int = 0,
 ) -> dict[str, Any]:
+    target = path or "/"
     data = browse.list_dir(
-        path or "/",
+        target,
         offset=max(0, offset),
         limit=max(1, min(limit, 500)),
         sort=sort,
         order=order,
         focus=focus or "",
     )
+    data["silent_check"] = (
+        syncer.maybe_reconcile_async(target)
+        if offset == 0 and not no_sync
+        else False
+    )
     library.log_op(
         "browse",
         "open",
-        path or "/",
+        target,
         f"offset={offset} limit={limit} sort={sort} order={order} total={data.get('total')}",
     )
     return data
@@ -1504,6 +1517,24 @@ def api_sync_now() -> dict[str, Any]:
         raise HTTPException(400, "请先完成真实授权并完成首次扫描")
     library.log_op("sync", "manual", "/", "手动触发增量更新")
     return syncer.run_once()
+
+
+@app.post("/api/sync/dir")
+def api_sync_dir(body: SyncDirIn) -> dict[str, Any]:
+    cfg = config.load()
+    if cfg.get("demo") or not cfg.get("access_token"):
+        raise HTTPException(400, "请先完成真实授权并完成首次扫描")
+    target = db.normalize_dir_path(body.path or "/")
+    library.log_op("sync", "dir", target, f"recursive={int(bool(body.recursive))}")
+    try:
+        return syncer.sync_dir(target, recursive=bool(body.recursive))
+    except baidu.BaiduError as exc:
+        raise HTTPException(400, f"目录刷新失败: {exc}") from exc
+
+
+@app.get("/api/sync/dir-status")
+def api_sync_dir_status(path: str = "/") -> dict[str, Any]:
+    return syncer.dir_check_status(path or "/")
 
 
 def _require_remote() -> None:
