@@ -375,7 +375,7 @@ class Scanner:
                 applog.app(
                     "scan.page",
                     strategy="category",
-                    category=cat,
+                    file_category=cat,
                     start=start,
                     count=len(items),
                     has_more=int(page.get("has_more") or 0),

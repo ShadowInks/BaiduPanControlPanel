@@ -179,7 +179,7 @@ class Syncer:
                 items = page.get("list") or []
                 applog.app(
                     "sync.page",
-                    category=cat,
+                    file_category=cat,
                     start=start,
                     count=len(items),
                     duration_ms=page_timer.ms(),

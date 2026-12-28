@@ -117,6 +117,21 @@ def test_api_log_switch_stops_new_access_records():
     config.update(api_log_enabled=True)
 
 
+def test_app_log_accepts_category_field_without_crashing():
+    applog.setup()
+    before = len(_read_jsonl())
+    applog.app("sync.page", category="1", start=0, count=3, duration_ms=1.2)
+    applog.app("scan.page", strategy="category", file_category="3", start=0, count=2)
+    rows = _read_jsonl()[before:]
+    sync = [row for row in rows if row.get("event") == "sync.page"][-1]
+    scan = [row for row in rows if row.get("event") == "scan.page"][-1]
+    assert sync["category"] == "app"
+    assert sync["field_category"] == "1"
+    assert sync["count"] == 3
+    assert scan["category"] == "app"
+    assert scan["file_category"] == "3"
+
+
 def test_client_log_accepts_frontend_events():
     client = TestClient(app)
     _unlock(client)

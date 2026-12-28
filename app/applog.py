@@ -205,7 +205,10 @@ def _now() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
 
 
-def emit(category: str, event: str, level: str = "info", **fields: Any) -> None:
+_RECORD_KEYS = {"ts", "level", "category", "event", "request_id", "ip", "job_id"}
+
+
+def emit(category: str, event: str, /, *, level: str = "info", **fields: Any) -> None:
     setup()
     record = {
         "ts": _now(),
@@ -216,8 +219,9 @@ def emit(category: str, event: str, level: str = "info", **fields: Any) -> None:
         "ip": fields.pop("ip", None) or client_ip(),
         "job_id": fields.pop("job_id", None) or job_id(),
     }
-    reserved = {"ts", "level", "category", "event", "request_id", "ip", "job_id"}
-    safe_fields = {k: v for k, v in fields.items() if k not in reserved}
+    safe_fields: dict[str, Any] = {}
+    for key, value in fields.items():
+        safe_fields[f"field_{key}" if key in _RECORD_KEYS else key] = value
     record.update(redact(safe_fields))
     line = json.dumps(record, ensure_ascii=False, default=str)
     text = (
